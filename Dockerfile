@@ -1,7 +1,13 @@
-FROM python:3.13-alpine
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY observer/go.mod observer/go.sum ./
+RUN go mod download
+COPY observer/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /observer .
+
+FROM alpine:3.22
 RUN adduser -D -u 10001 witness
-COPY witness.py /opt/witness/witness.py
-RUN chmod 755 /opt/witness/witness.py
+COPY --from=build /observer /usr/local/bin/observer
 USER witness
-ENTRYPOINT ["python3", "/opt/witness/witness.py"]
-CMD ["voter", "--config", "/config/voter.json"]
+ENTRYPOINT ["/usr/local/bin/observer"]
+CMD ["run", "--config", "/config/observer.json"]

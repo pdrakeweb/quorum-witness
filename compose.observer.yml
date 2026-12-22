@@ -1,0 +1,17 @@
+# Dedicated quorum observer container: one per Docker host.
+# Host networking: gossip (7946 tcp+udp) and dashboard (8790) bind the
+# addresses in observer.json; probes use the host source IP, which the
+# client LAN-only check depends on.
+services:
+  quorum-observer:
+    build: .
+    image: quorum-witness:2
+    container_name: quorum-observer
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./observer.json:/config/observer.json:ro
+    command: ["run", "--config", "/config/observer.json"]

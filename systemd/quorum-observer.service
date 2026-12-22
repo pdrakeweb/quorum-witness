@@ -1,0 +1,19 @@
+[Unit]
+Description=Quorum witness gossip observer (memberlist)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=quorum-witness
+Group=quorum-witness
+ExecStart=/opt/quorum-witness/observer run --config /etc/quorum-witness/observer.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
