@@ -5,7 +5,7 @@
 services:
   quorum-observer:
     build: .
-    image: quorum-witness:2
+    image: quorum-witness:3
     container_name: quorum-observer
     restart: unless-stopped
     network_mode: host

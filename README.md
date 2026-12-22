@@ -18,7 +18,9 @@ Many non-involved observers decide whether a host is actually down.
   higher weight. Private keys never leave their node; the registry
   carries public keys only.
 - Every observer serves `/dashboard`, `/status`, `/decision?target=<name>`
-  and `/healthz` (default port 8790 in the examples).
+  and `/healthz` (default port 8790 in the examples). The dashboard is
+  chart/table-first: KPI cards, weighted target bars, vote-age bars vs
+  TTL, voter/member tables, and a drop-voter simulator.
 
 ## Quorum rules (defaults)
 

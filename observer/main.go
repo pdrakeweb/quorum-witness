@@ -966,11 +966,15 @@ type Status struct {
 	Targets          map[string]Decision `json:"targets"`
 	Accepted         int64               `json:"accepted_observations"`
 	Rejected         int64               `json:"rejected_observations"`
+	VoteTTLSeconds   int                 `json:"vote_ttl_seconds"`
+	SustainedSeconds int                 `json:"sustained_seconds"`
 }
 
 func (o *observer) status() Status {
 	now := time.Now()
-	st := Status{Node: o.cfg.Voter, Targets: map[string]Decision{}}
+	rules := o.cfg.rules()
+	st := Status{Node: o.cfg.Voter, Targets: map[string]Decision{},
+		VoteTTLSeconds: rules.VoteTTLSeconds, SustainedSeconds: rules.SustainedSeconds}
 	for target := range o.cfg.Targets {
 		st.Targets[target] = o.store.decision(target, now)
 	}
@@ -992,47 +996,203 @@ func (o *observer) status() Status {
 	return st
 }
 
+// renderDashboard is chart/table-first: KPI cards, weighted target bars,
+// vote-age bars, voter/member tables, drop-voter simulator. Minimal prose.
 func renderDashboard(st Status) string {
 	names := make([]string, 0, len(st.Targets))
 	for name := range st.Targets {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	var b strings.Builder
-	b.WriteString("<!doctype html><title>Quorum</title>" +
-		"<meta http-equiv='refresh' content='15'>" +
-		"<h1>Quorum (gossip, no aggregator)</h1>")
-	fmt.Fprintf(&b, "<p>Node <b>%s</b> &middot; members %d &middot; epoch %d &middot; "+
-		"weights: observer 3, server 2, client 1 (clients abstain off home LAN)</p>",
-		html.EscapeString(st.Node), len(st.Members), st.Epoch)
-	b.WriteString("<table border=1 cellspacing=0 cellpadding=6>" +
-		"<tr><th>Target</th><th>Verdict</th><th>Up weight</th><th>Weight</th><th>Voters</th></tr>")
+	ttl := st.VoteTTLSeconds
+	if ttl < 1 {
+		ttl = 90
+	}
+	type voterAgg struct {
+		view                    VoterView
+		up, down, unknown, maxAge int
+	}
+	voters := map[string]*voterAgg{}
+	domains := map[string]bool{}
+	upSustained, downSustained, hold := 0, 0, 0
 	for _, name := range names {
 		d := st.Targets[name]
-		total := d.TotalWeight
-		if total < 1 {
-			total = 1
+		switch d.Verdict {
+		case "majority_up_sustained":
+			upSustained++
+		case "majority_down_sustained":
+			downSustained++
+		default:
+			hold++
 		}
-		upPct := 100 * d.UpWeight / total
-		var voters []string
+		for _, dom := range d.Domains {
+			domains[dom] = true
+		}
 		for _, v := range d.Voters {
-			voters = append(voters, fmt.Sprintf("%s(%s/%d:%s %ds)",
-				v.Voter, v.Class, v.Weight, v.State, v.AgeSeconds))
+			a := voters[v.Voter]
+			if a == nil {
+				a = &voterAgg{view: v}
+				voters[v.Voter] = a
+			}
+			switch v.State {
+			case "up":
+				a.up++
+			case "down":
+				a.down++
+			default:
+				a.unknown++
+			}
+			if v.AgeSeconds > a.maxAge {
+				a.maxAge = v.AgeSeconds
+			}
 		}
-		fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td>"+
-			"<td><div style='background:#c33;height:14px;width:220px'>"+
-			"<div style='background:#2a2;height:14px;width:%d%%'></div></div></td>"+
-			"<td>up %d / down %d of %d</td><td>%s</td></tr>",
-			html.EscapeString(name), html.EscapeString(d.Verdict), upPct,
-			d.UpWeight, d.DownWeight, d.TotalWeight,
-			html.EscapeString(strings.Join(voters, ", ")))
 	}
-	b.WriteString("</table><h2>Members</h2><ul>")
+	voterNames := make([]string, 0, len(voters))
+	for n := range voters {
+		voterNames = append(voterNames, n)
+	}
+	sort.Strings(voterNames)
+	pct := func(part, total int) float64 {
+		if total < 1 {
+			return 0
+		}
+		return 100 * float64(part) / float64(total)
+	}
+	esc := html.EscapeString
+	var b strings.Builder
+	b.WriteString("<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+		"<meta name='viewport' content='width=device-width,initial-scale=1'>" +
+		"<meta http-equiv='refresh' content='15'><title>Cluster Quorum</title><style>" +
+		":root{color-scheme:dark;--bg:#0b1020;--card:#141b31;--line:#263154;--tx:#e8ecf8;--mut:#93a0c2;" +
+		"--up:#2fbf71;--down:#e5484d;--unk:#5b6a8c;--acc:#5b8cff}" +
+		"*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);" +
+		"font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}" +
+		"main{max-width:1180px;margin:0 auto;padding:18px 16px 32px}" +
+		"header{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;justify-content:space-between}" +
+		"h1{font-size:22px;margin:0}h2{font-size:15px;margin:0 0 10px;color:var(--mut);" +
+		"text-transform:uppercase;letter-spacing:.06em}.sub{color:var(--mut);font-size:12px}" +
+		".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}" +
+		".kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}" +
+		".kpi b{display:block;font-size:26px;line-height:1.1}.kpi span{color:var(--mut);font-size:12px}" +
+		".grid{display:grid;grid-template-columns:1fr;gap:12px}@media(min-width:900px){.grid{grid-template-columns:3fr 2fr}}" +
+		".card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}" +
+		"table{width:100%;border-collapse:collapse;font-size:13px}" +
+		"th{color:var(--mut);text-align:left;font-weight:600;padding:6px 8px;border-bottom:1px solid var(--line)}" +
+		"td{padding:6px 8px;border-bottom:1px solid #1c2547;vertical-align:middle}" +
+		"tr:last-child td{border-bottom:0}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}" +
+		".bar{display:flex;height:14px;min-width:140px;border-radius:4px;overflow:hidden;background:var(--unk)}" +
+		".bar i{display:block;height:100%}.bu{background:var(--up)}.bd{background:var(--down)}.bk{background:var(--unk)}" +
+		".agebar{height:10px;min-width:100px;border-radius:4px;background:#1c2547;overflow:hidden}" +
+		".agebar i{display:block;height:100%;background:var(--acc)}" +
+		".pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11px;white-space:nowrap}" +
+		".p-up{background:#123626;color:#5eeaa0}.p-down{background:#3d1620;color:#ff8a8e}.p-hold{background:#2a3352;color:#b9c4e4}" +
+		".legend{color:var(--mut);font-size:12px;margin-top:8px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px}" +
+		"select{background:#0e1530;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:6px}" +
+		".sim{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.sim b{font-size:16px}" +
+		"details{color:var(--mut);font-size:12px}summary{cursor:pointer}" +
+		"</style></head><body><main>")
+	fmt.Fprintf(&b, "<header><h1>Cluster Quorum</h1><div class='sub'>node <b>%s</b> &middot; gossip (memberlist/SWIM), no aggregator &middot; "+
+		"weights: observer 3, server 2, client 1 &middot; clients abstain off home LAN &middot; refresh 15s</div></header>",
+		esc(st.Node))
+	// KPI cards
+	fmt.Fprintf(&b, "<section class='kpis'>"+
+		"<div class='kpi'><b>%d/%d</b><span>targets majority-up sustained</span></div>"+
+		"<div class='kpi'><b>%d</b><span>majority-down sustained</span></div>"+
+		"<div class='kpi'><b>%d</b><span>hold / no majority</span></div>"+
+		"<div class='kpi'><b>%d</b><span>gossip members</span></div>"+
+		"<div class='kpi'><b>%d</b><span>fresh voters</span></div>"+
+		"<div class='kpi'><b>%d</b><span>failure domains</span></div>"+
+		"<div class='kpi'><b>%d</b><span>epoch</span></div>"+
+		"<div class='kpi'><b>%d</b><span>rejected observations</span></div></section>",
+		upSustained, len(names), downSustained, hold, len(st.Members),
+		len(voterNames), len(domains), st.Epoch, st.Rejected)
+	b.WriteString("<div class='grid'><div>")
+	// Targets: weighted stacked bars
+	b.WriteString("<section class='card'><h2>Targets &mdash; weighted votes</h2><table>" +
+		"<tr><th>Target</th><th>Verdict</th><th>Up / down weight</th><th class='num'>Weight</th></tr>")
+	for _, name := range names {
+		d := st.Targets[name]
+		unk := d.TotalWeight - d.UpWeight - d.DownWeight
+		if unk < 0 {
+			unk = 0
+		}
+		pill := "p-hold"
+		if d.Verdict == "majority_up_sustained" {
+			pill = "p-up"
+		} else if d.Verdict == "majority_down_sustained" {
+			pill = "p-down"
+		}
+		fmt.Fprintf(&b, "<tr><td><b>%s</b></td><td><span class='pill %s'>%s</span></td>"+
+			"<td><div class='bar' title='up %.1f%% down %.1f%% other %.1f%%'>"+
+			"<i class='bu' style='width:%.1f%%'></i><i class='bd' style='width:%.1f%%'></i>"+
+			"<i class='bk' style='width:%.1f%%'></i></div></td>"+
+			"<td class='num'>up %d / down %d of %d</td></tr>",
+			esc(name), pill, esc(d.Verdict),
+			pct(d.UpWeight, d.TotalWeight), pct(d.DownWeight, d.TotalWeight), pct(unk, d.TotalWeight),
+			pct(d.UpWeight, d.TotalWeight), pct(d.DownWeight, d.TotalWeight), pct(unk, d.TotalWeight),
+			d.UpWeight, d.DownWeight, d.TotalWeight)
+	}
+	b.WriteString("</table><div class='legend'><i class='bu'></i>up<i class='bd'></i>down<i class='bk'></i>unknown/abstain</div></section>")
+	// Drop-voter simulator (client-side, from embedded decisions)
+	raw, _ := json.Marshal(st.Targets)
+	b.WriteString("<section class='card'><h2>Drop-voter simulator</h2><div class='sim'>" +
+		"<select id='sim-target'>")
+	for _, name := range names {
+		fmt.Fprintf(&b, "<option>%s</option>", esc(name))
+	}
+	b.WriteString("</select><span>drop</span><select id='sim-drop'><option value=''>none</option>")
+	for _, n := range voterNames {
+		fmt.Fprintf(&b, "<option>%s</option>", esc(n))
+	}
+	b.WriteString("</select><b id='sim-out'></b></div>" +
+		"<div class='legend'>Weights only; sustained/veto rules not simulated.</div></section>")
+	fmt.Fprintf(&b, "<script>var T=%s;", strings.ReplaceAll(string(raw), "</", "<\\/"))
+	b.WriteString("function sim(){var t=T[document.getElementById('sim-target').value]," +
+		"drop=document.getElementById('sim-drop').value,up=0,down=0;" +
+		"(t.voters||[]).forEach(function(v){if(v.voter===drop)return;" +
+		"if(v.state==='up')up+=v.weight;else if(v.state==='down')down+=v.weight;});" +
+		"var tot=up+down,verdict='hold';" +
+		"if(tot>0&&up>tot/2)verdict='majority up';else if(tot>0&&down>tot/2)verdict='majority down';" +
+		"document.getElementById('sim-out').textContent=verdict+' \\u00b7 up '+up+' / down '+down+' of '+tot;}" +
+		"document.getElementById('sim-target').onchange=sim;" +
+		"document.getElementById('sim-drop').onchange=sim;sim();</script>")
+	b.WriteString("</div><div>")
+	// Voters: freshness bars + table
+	fmt.Fprintf(&b, "<section class='card'><h2>Voters &mdash; vote age vs %ds TTL</h2><table>"+
+		"<tr><th>Voter</th><th>Age</th><th class='num'>s</th></tr>", ttl)
+	for _, n := range voterNames {
+		a := voters[n]
+		w := pct(a.maxAge, ttl)
+		if w > 100 {
+			w = 100
+		}
+		fmt.Fprintf(&b, "<tr><td><b>%s</b><div class='sub'>%s &middot; %s &middot; w%d</div></td>"+
+			"<td><div class='agebar' title='%.1f%% of TTL'><i style='width:%.1f%%'></i></div></td>"+
+			"<td class='num'>%d/%d</td></tr>",
+			esc(n), esc(a.view.Class), esc(a.view.Domain), a.view.Weight, w, w, a.maxAge, ttl)
+	}
+	b.WriteString("</table></section>")
+	b.WriteString("<section class='card'><h2>Voter states</h2><table>" +
+		"<tr><th>Voter</th><th class='num'>Up</th><th class='num'>Down</th><th class='num'>Unknown</th></tr>")
+	for _, n := range voterNames {
+		a := voters[n]
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class='num'>%d</td><td class='num'>%d</td><td class='num'>%d</td></tr>",
+			esc(n), a.up, a.down, a.unknown)
+	}
+	b.WriteString("</table></section>")
+	// Members
+	b.WriteString("<section class='card'><h2>Gossip members</h2><table>" +
+		"<tr><th>Member</th><th>Address</th></tr>")
 	for _, m := range st.Members {
-		fmt.Fprintf(&b, "<li>%s %s %s</li>", html.EscapeString(m.Name),
-			html.EscapeString(m.Address), html.EscapeString(m.Meta))
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class='num'>%s</td></tr>",
+			esc(m.Name), esc(m.Address))
 	}
-	b.WriteString("</ul>")
+	b.WriteString("</table>")
+	if len(st.RegisteredVoters) > 0 {
+		fmt.Fprintf(&b, "<details><summary>Registered voters (%d)</summary>%s</details>",
+			len(st.RegisteredVoters), esc(strings.Join(st.RegisteredVoters, ", ")))
+	}
+	b.WriteString("</section></div></div></main></body></html>")
 	return b.String()
 }
 
