@@ -8,6 +8,22 @@
   ],
   "dashboard_label": "observer-a",
   "dashboard_url": "https://observer-a.example.com/dashboard",
+  "esp32_witness": {
+    "bind": "192.168.1.10:8791",
+    "devices": {
+      "esp32-witness-1": {
+        "allowed_relays": [
+          "server-a",
+          "server-b"
+        ],
+        "allowed_source_subnets": [
+          "192.168.1.0/24"
+        ],
+        "hmac_key": "REPLACE_WITH_32_BYTE_HEX_SECRET",
+        "voter": "esp32-witness-1"
+      }
+    }
+  },
   "gossip_port": 7946,
   "home_subnets": [
     "192.168.1.0/24"
@@ -20,6 +36,11 @@
   ],
   "private_key": "REPLACE_WITH_KEYGEN_PRIVATE_KEY",
   "registry": {
+    "esp32-witness-1": {
+      "class": "witness",
+      "domain": "lan",
+      "weight": 0.5
+    },
     "laptop": {
       "class": "client",
       "domain": "lan",

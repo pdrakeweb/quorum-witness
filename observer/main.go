@@ -37,20 +37,20 @@ import (
 
 const version = 2
 
-var classWeights = map[string]int{"observer": 3, "server": 2, "client": 1}
+var classWeights = map[string]float64{"observer": 3, "server": 2, "client": 1, "witness": 0.5}
 
 // ------------------------------------------------------------------ config
 
 type RegistryEntry struct {
-	Domain         string `json:"domain"`
-	Class          string `json:"class"`
-	Weight         int    `json:"weight,omitempty"`
-	PublicKey      string `json:"public_key"` // base64 Ed25519 public key
-	DashboardURL   string `json:"dashboard_url,omitempty"`
-	DashboardLabel string `json:"dashboard_label,omitempty"`
+	Domain         string  `json:"domain"`
+	Class          string  `json:"class"`
+	Weight         float64 `json:"weight,omitempty"`
+	PublicKey      string  `json:"public_key"` // base64 Ed25519 public key
+	DashboardURL   string  `json:"dashboard_url,omitempty"`
+	DashboardLabel string  `json:"dashboard_label,omitempty"`
 }
 
-func (e RegistryEntry) effectiveWeight() int {
+func (e RegistryEntry) effectiveWeight() float64 {
 	if e.Weight > 0 {
 		return e.Weight
 	}
@@ -94,6 +94,18 @@ func defaultRules() Rules {
 		VoteTTLSeconds: 90, SustainedSeconds: 90}
 }
 
+type WitnessDevice struct {
+	Voter                string   `json:"voter"`
+	HMACKey              string   `json:"hmac_key"` // hex or base64, secret
+	AllowedSourceSubnets []string `json:"allowed_source_subnets,omitempty"`
+	AllowedRelays        []string `json:"allowed_relays,omitempty"`
+}
+
+type ESP32WitnessConfig struct {
+	Bind    string                   `json:"bind,omitempty"` // host:port UDP
+	Devices map[string]WitnessDevice `json:"devices,omitempty"`
+}
+
 type Config struct {
 	Voter           string                   `json:"voter"`
 	Class           string                   `json:"class,omitempty"`
@@ -113,6 +125,7 @@ type Config struct {
 	LanOnly         bool                     `json:"lan_only,omitempty"`
 	HomeSubnets     []string                 `json:"home_subnets,omitempty"`
 	LanGateway      string                   `json:"lan_gateway,omitempty"`
+	ESP32Witness    *ESP32WitnessConfig      `json:"esp32_witness,omitempty"`
 }
 
 func (c *Config) rules() Rules {
@@ -201,15 +214,49 @@ type Payload struct {
 	Nonce     string  `json:"nonce"`
 }
 
+// WitnessAttestation is present when a memberlist observer relays a
+// lightweight ESP32 witness packet. The relay signs the envelope; the
+// payload voter remains the witness identity from the local registry.
+type WitnessAttestation struct {
+	Relay            string `json:"relay"`
+	DeviceID         string `json:"device_id"`
+	BootID           uint32 `json:"boot_id"`
+	Sequence         uint32 `json:"sequence"`
+	HeapMinFree      uint32 `json:"heap_min_free,omitempty"`
+	HeapLargestBlock uint32 `json:"heap_largest_block,omitempty"`
+	WiFiRSSI         int    `json:"wifi_rssi,omitempty"`
+}
+
 type Envelope struct {
-	Payload   Payload `json:"payload"`
-	Signature string  `json:"signature"` // base64 Ed25519
+	Payload   Payload             `json:"payload"`
+	Witness   *WitnessAttestation `json:"witness,omitempty"`
+	Signature string              `json:"signature"` // base64 Ed25519
+}
+
+func envelopeSigningBytes(env Envelope) []byte {
+	if env.Witness == nil {
+		raw, _ := json.Marshal(env.Payload)
+		return raw
+	}
+	raw, _ := json.Marshal(struct {
+		Payload Payload             `json:"payload"`
+		Witness *WitnessAttestation `json:"witness"`
+	}{env.Payload, env.Witness})
+	return raw
 }
 
 func signEnvelope(key ed25519.PrivateKey, p Payload) Envelope {
-	raw, _ := json.Marshal(p)
-	return Envelope{Payload: p,
-		Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, raw))}
+	env := Envelope{Payload: p}
+	env.Signature = base64.StdEncoding.EncodeToString(
+		ed25519.Sign(key, envelopeSigningBytes(env)))
+	return env
+}
+
+func signWitnessEnvelope(key ed25519.PrivateKey, p Payload, att WitnessAttestation) Envelope {
+	env := Envelope{Payload: p, Witness: &att}
+	env.Signature = base64.StdEncoding.EncodeToString(
+		ed25519.Sign(key, envelopeSigningBytes(env)))
+	return env
 }
 
 // Vote is a verified observation enriched from the local registry. Domain,
@@ -218,7 +265,7 @@ type Vote struct {
 	Voter  string  `json:"voter"`
 	Domain string  `json:"domain"`
 	Class  string  `json:"class"`
-	Weight int     `json:"weight"`
+	Weight float64 `json:"weight"`
 	State  string  `json:"state"`
 	TS     float64 `json:"ts"`
 	Detail string  `json:"detail,omitempty"`
@@ -232,6 +279,7 @@ type store struct {
 	rules         Rules
 	obs           map[string]map[string]Envelope // target -> voter -> envelope
 	nonces        map[string]string              // voter:nonce -> payload hash
+	witnessSeq    map[string]uint32              // device/boot -> highest sequence
 	majoritySince map[string]time.Time
 	majorityState map[string]string
 	epoch         int64
@@ -245,6 +293,7 @@ func newStore(cfg *Config) *store {
 	s := &store{cfg: cfg, rules: cfg.rules(),
 		obs:           map[string]map[string]Envelope{},
 		nonces:        map[string]string{},
+		witnessSeq:    map[string]uint32{},
 		majoritySince: map[string]time.Time{},
 		majorityState: map[string]string{}}
 	s.broadcasts = &memberlist.TransmitLimitedQueue{
@@ -289,7 +338,27 @@ func (s *store) accept(env Envelope, now time.Time, rebroadcast bool) bool {
 		s.reject()
 		return false
 	}
-	pubRaw, err := decodeKeyMaterial(entry.PublicKey)
+	signer := p.Voter
+	if env.Witness != nil {
+		if entry.Class != "witness" || s.cfg.ESP32Witness == nil {
+			s.reject()
+			return false
+		}
+		dev, ok := s.cfg.ESP32Witness.Devices[env.Witness.DeviceID]
+		if !ok || dev.Voter != p.Voter || env.Witness.Relay == "" ||
+			(len(dev.AllowedRelays) > 0 && !contains(dev.AllowedRelays, env.Witness.Relay)) {
+			s.reject()
+			return false
+		}
+		relayEntry, ok := s.cfg.Registry[env.Witness.Relay]
+		if !ok || (relayEntry.Class != "server" && relayEntry.Class != "observer") {
+			s.reject()
+			return false
+		}
+		signer = env.Witness.Relay
+	}
+	signerEntry := s.cfg.Registry[signer]
+	pubRaw, err := decodeKeyMaterial(signerEntry.PublicKey)
 	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
 		s.reject()
 		return false
@@ -299,7 +368,7 @@ func (s *store) accept(env Envelope, now time.Time, rebroadcast bool) bool {
 		s.reject()
 		return false
 	}
-	raw, _ := json.Marshal(p)
+	raw := envelopeSigningBytes(env)
 	if !ed25519.Verify(ed25519.PublicKey(pubRaw), raw, sig) {
 		s.reject()
 		return false
@@ -316,6 +385,17 @@ func (s *store) accept(env Envelope, now time.Time, rebroadcast bool) bool {
 		s.mu.Unlock()
 		s.reject() // nonce reuse with different payload: replay/forgery
 		return false
+	}
+	if env.Witness != nil {
+		seqKey := fmt.Sprintf("%s/%d", env.Witness.DeviceID, env.Witness.BootID)
+		if prev, seen := s.witnessSeq[seqKey]; seen && env.Witness.Sequence < prev {
+			s.mu.Unlock()
+			s.reject() // replayed older witness packet
+			return false
+		}
+		if env.Witness.Sequence > s.witnessSeq[seqKey] {
+			s.witnessSeq[seqKey] = env.Witness.Sequence
+		}
 	}
 	s.nonces[nonceKey] = hash
 	byVoter := s.obs[p.Target]
@@ -377,12 +457,12 @@ func (s *store) allEnvelopes() []Envelope {
 // -------------------------------------------------------------- evaluation
 
 type VoterView struct {
-	Voter      string `json:"voter"`
-	Domain     string `json:"domain"`
-	Class      string `json:"class"`
-	Weight     int    `json:"weight"`
-	State      string `json:"state"`
-	AgeSeconds int    `json:"age_seconds"`
+	Voter      string  `json:"voter"`
+	Domain     string  `json:"domain"`
+	Class      string  `json:"class"`
+	Weight     float64 `json:"weight"`
+	State      string  `json:"state"`
+	AgeSeconds int     `json:"age_seconds"`
 }
 
 type Decision struct {
@@ -396,9 +476,9 @@ type Decision struct {
 	DecisiveVoters   int         `json:"decisive_voters"`
 	UpVotes          int         `json:"up_votes"`
 	DownVotes        int         `json:"down_votes"`
-	UpWeight         int         `json:"up_weight"`
-	DownWeight       int         `json:"down_weight"`
-	TotalWeight      int         `json:"total_weight"`
+	UpWeight         float64     `json:"up_weight"`
+	DownWeight       float64     `json:"down_weight"`
+	TotalWeight      float64     `json:"total_weight"`
 	Domains          []string    `json:"domains"`
 	Voters           []VoterView `json:"voters"`
 	Reasons          []string    `json:"reasons"`
@@ -425,7 +505,7 @@ func evaluate(votes []Vote, rules Rules, now time.Time,
 		}
 	}
 	domainSet := map[string]bool{}
-	upW, downW := 0, 0
+	upW, downW := 0.0, 0.0
 	for _, v := range decisive {
 		domainSet[v.Domain] = true
 	}
@@ -466,7 +546,7 @@ func evaluate(votes []Vote, rules Rules, now time.Time,
 	default:
 		total := upW + downW
 		switch {
-		case total > 0 && float64(downW)/float64(total) > rules.MajorityFraction:
+		case total > 0 && downW/total > rules.MajorityFraction:
 			// LAN veto: a remote observer alone seeing the LAN dark may be a
 			// subnet-router/WAN failure. If a LAN server/observer also votes
 			// down, the LAN is not unanimous and weights decide.
@@ -478,7 +558,7 @@ func evaluate(votes []Vote, rules Rules, now time.Time,
 				}
 			}
 			for _, v := range down {
-				if contains(rules.VetoDomains, v.Domain) && v.Class != "client" {
+				if contains(rules.VetoDomains, v.Domain) && v.Class != "client" && v.Class != "witness" {
 					lanServerDown = true
 				}
 			}
@@ -489,11 +569,11 @@ func evaluate(votes []Vote, rules Rules, now time.Time,
 			} else {
 				majority = "down"
 			}
-		case total > 0 && float64(upW)/float64(total) > rules.MajorityFraction:
+		case total > 0 && upW/total > rules.MajorityFraction:
 			majority = "up"
 		default:
 			d.Reasons = append(d.Reasons, fmt.Sprintf(
-				"no weighted majority: %d down / %d up of %d weight; current primary stays primary",
+				"no weighted majority: %g down / %g up of %g weight; current primary stays primary",
 				downW, upW, total))
 		}
 	}
@@ -956,6 +1036,9 @@ func (o *observer) start() error {
 			}
 		}(bindAddr)
 	}
+	if err := o.startWitnessListener(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1121,11 +1204,11 @@ func renderDashboard(st Status) string {
 		voterNames = append(voterNames, n)
 	}
 	sort.Strings(voterNames)
-	pct := func(part, total int) float64 {
-		if total < 1 {
+	pct := func(part, total float64) float64 {
+		if total <= 0 {
 			return 0
 		}
-		return 100 * float64(part) / float64(total)
+		return 100 * part / total
 	}
 	esc := html.EscapeString
 	var b strings.Builder
@@ -1232,7 +1315,7 @@ func renderDashboard(st Status) string {
 			"<td><div class='bar' title='up %.1f%% down %.1f%% other %.1f%%'>"+
 			"<i class='bu' style='width:%.1f%%'></i><i class='bd' style='width:%.1f%%'></i>"+
 			"<i class='bk' style='width:%.1f%%'></i></div></td>"+
-			"<td class='num'>up %d / down %d of %d</td></tr>",
+			"<td class='num'>up %g / down %g of %g</td></tr>",
 			esc(name), pill, esc(d.Verdict),
 			pct(d.UpWeight, d.TotalWeight), pct(d.DownWeight, d.TotalWeight), pct(unk, d.TotalWeight),
 			pct(d.UpWeight, d.TotalWeight), pct(d.DownWeight, d.TotalWeight), pct(unk, d.TotalWeight),
@@ -1268,11 +1351,11 @@ func renderDashboard(st Status) string {
 		"<tr><th>Voter</th><th>Age</th><th class='num'>s</th></tr>", ttl)
 	for _, n := range voterNames {
 		a := voters[n]
-		w := pct(a.maxAge, ttl)
+		w := pct(float64(a.maxAge), float64(ttl))
 		if w > 100 {
 			w = 100
 		}
-		fmt.Fprintf(&b, "<tr><td><b>%s</b><div class='sub'>%s &middot; %s &middot; w%d</div></td>"+
+		fmt.Fprintf(&b, "<tr><td><b>%s</b><div class='sub'>%s &middot; %s &middot; w%g</div></td>"+
 			"<td><div class='agebar' title='%.1f%% of TTL'><i style='width:%.1f%%'></i></div></td>"+
 			"<td class='num'>%d/%d</td></tr>",
 			esc(n), esc(a.view.Class), esc(a.view.Domain), a.view.Weight, w, w, a.maxAge, ttl)

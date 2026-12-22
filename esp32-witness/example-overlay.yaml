@@ -1,0 +1,59 @@
+# Generic quorum_witness overlay for the PROXY image of a dual-mode
+# ESP32 proxy/capture device. Example addresses only (192.168.1.x);
+# replace with your LAN. Include from the proxy config with:
+#
+#   packages:
+#     quorum_witness: !include example-overlay.yaml
+#
+# (adjust the path to wherever this directory lives relative to the
+# device config). The capture image must NOT include this overlay:
+# capture abstains by absence. If the capture image shares one config
+# file, gate it instead with `capture_mode: true` (explicit abstain
+# packets, no probes) or `enabled: false` (complete silence).
+#
+# Required secret (secrets.yaml, never commit a real value):
+#   quorum_witness_hmac_key: "replace-with-32-plus-random-chars"
+#
+# No OTA/flash is authorized by this file. See README.md preflight gates.
+
+external_components:
+  - source:
+      type: local
+      # Path relative to the device config file that includes this
+      # overlay. Point it at this repo's components/ directory.
+      path: components
+    components: [quorum_witness]
+
+quorum_witness:
+  # Stable per-device identity receivers key votes on. Unique per board.
+  device_id: witness-01
+  hmac_key: !secret quorum_witness_hmac_key
+  # 1-3 UDP receivers (observers). Same signed packet to each.
+  destinations:
+    - host: 192.168.1.10
+      port: 8791
+    - host: 192.168.1.11
+      port: 8791
+  # 1-8 TCP targets, probed one at a time, staggered by probe_gap.
+  # Prefer IPv4 literals: hostnames resolve via blocking DNS (cached,
+  # retried at most every 5 min) and cost heap/flash on a no-PSRAM part.
+  targets:
+    - name: gateway
+      host: 192.168.1.1
+      port: 443
+    - name: server-a
+      host: 192.168.1.20
+      port: 22
+    - name: server-b
+      host: 192.168.1.21
+      port: 8123
+  interval: 30s
+  probe_timeout: 1500ms
+  probe_gap: 250ms
+  # Suspend probing (abstain packet, heap_guard_ok=0) when the largest
+  # free internal block drops below this many bytes. 0 disables.
+  heap_guard_threshold: 16384
+  # Optional runtime gates. Plain bools work too. Example: only witness
+  # while the dual-mode component reports proxy mode.
+  # enabled: !lambda 'return id(dual_mode).is_proxy_mode();'
+  # capture_mode: !lambda 'return id(dual_mode).is_capture_mode();'
