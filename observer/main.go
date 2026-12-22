@@ -1091,9 +1091,7 @@ func renderDashboard(st Status) string {
 		".sim{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.sim b{font-size:16px}" +
 		"details{color:var(--mut);font-size:12px}summary{cursor:pointer}" +
 		"</style></head><body><main>")
-	fmt.Fprintf(&b, "<header><h1>Cluster Quorum</h1><div class='sub'>node <b>%s</b> &middot; gossip (memberlist/SWIM), no aggregator &middot; "+
-		"weights: observer 3, server 2, client 1 &middot; clients abstain off home LAN &middot; refresh 15s</div></header>",
-		esc(st.Node))
+	b.WriteString("<header><h1>Cluster Quorum</h1></header>")
 	// KPI cards
 	fmt.Fprintf(&b, "<section class='kpis'>"+
 		"<div class='kpi'><b>%d/%d</b><span>targets majority-up sustained</span></div>"+

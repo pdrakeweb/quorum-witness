@@ -187,9 +187,10 @@ func TestDashboardWeights(t *testing.T) {
 			"svc": {Verdict: "majority_up_sustained", UpWeight: 5, DownWeight: 3,
 				TotalWeight: 8, Voters: []VoterView{{Voter: "oci", Class: "observer",
 					Weight: 3, State: "up", AgeSeconds: 45}}}}})
-	if !strings.Contains(html, "observer 3, server 2, client 1") ||
+	if strings.Contains(html, "observer 3, server 2, client 1") ||
+		strings.Contains(html, "gossip (memberlist/SWIM)") ||
 		!strings.Contains(html, "up 5 / down 3 of 8") {
-		t.Fatalf("dashboard missing weights: %s", html)
+		t.Fatalf("dashboard header narrative present or weights missing: %s", html)
 	}
 	// Numeric chart check: 5/8=62.5% up, 3/8=37.5% down, age 45/90=50.0%.
 	for _, want := range []string{"width:62.5%", "width:37.5%", "width:50.0%",
