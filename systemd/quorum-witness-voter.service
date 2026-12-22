@@ -1,0 +1,18 @@
+[Unit]
+Description=Homelab quorum witness voter
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/quorum-witness/witness.py voter --config /etc/quorum-witness/voter.json
+Restart=on-failure
+RestartSec=5
+User=quorum-witness
+Group=quorum-witness
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

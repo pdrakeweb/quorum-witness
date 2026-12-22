@@ -1,0 +1,19 @@
+# Quorum witness voter for laptop / desktop / any spare machine.
+# 1. python3 witness.py keygen   (or: docker compose run --rm witness keygen)
+# 2. Put the key in voter.json (mode 600) AND register it in the aggregator
+#    config on remote-host under this voter's name + failure domain.
+# 3. docker compose -f compose.voter.yml up -d --build
+# Outbound only: probes LAN targets, POSTs signed votes to the aggregator
+# over the tailnet. No inbound ports. Sleeping laptop = abstention.
+services:
+  witness:
+    build: .
+    image: quorum-witness:1
+    container_name: quorum-witness
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./voter.json:/config/voter.json:ro
+    command: ["voter", "--config", "/config/voter.json"]

@@ -1,0 +1,43 @@
+{
+  "bind": "100.64.0.10",
+  "port": 8790,
+  "rules": {
+    "min_fresh_voters": 3,
+    "min_domains": 2,
+    "majority_fraction": 0.5,
+    "vote_ttl_seconds": 90,
+    "sustained_seconds": 90
+  },
+  "targets": {
+    "server-a": {
+      "rules": {
+        "veto_domains": [
+          "lan"
+        ]
+      }
+    },
+    "gateway": {}
+  },
+  "voters": {
+    "remote-observer": {
+      "domain": "remote",
+      "class": "observer",
+      "key": "REPLACE_WITH_KEYGEN_OUTPUT"
+    },
+    "server-1": {
+      "domain": "lan",
+      "class": "server",
+      "key": "REPLACE_WITH_KEYGEN_OUTPUT"
+    },
+    "server-2": {
+      "domain": "lan",
+      "class": "server",
+      "key": "REPLACE_WITH_KEYGEN_OUTPUT"
+    },
+    "laptop": {
+      "domain": "lan",
+      "class": "client",
+      "key": "REPLACE_WITH_KEYGEN_OUTPUT"
+    }
+  }
+}
