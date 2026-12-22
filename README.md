@@ -94,3 +94,13 @@ cd observer && go test ./...
 Weighted quorum, LAN veto, sustained/stale/split votes, Ed25519
 tamper/replay/nonce-reuse rejection, LAN-only abstention, dashboard,
 and a 3-node gossip convergence test with no aggregator.
+
+## Peer dashboard links
+
+- Set `dashboard_url` and `dashboard_label` in each observer config; the
+  observer advertises them in gossip node metadata (a registry entry of
+  the same name is the fallback for peers that do not advertise yet)
+- Every dashboard header links to the dashboards of the observers
+  currently participating in gossip, current node marked; gossip-member
+  names link too. Only absolute http/https URLs without credentials are
+  rendered, and a peer that leaves gossip drops out of the nav

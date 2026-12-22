@@ -42,10 +42,12 @@ var classWeights = map[string]int{"observer": 3, "server": 2, "client": 1}
 // ------------------------------------------------------------------ config
 
 type RegistryEntry struct {
-	Domain    string `json:"domain"`
-	Class     string `json:"class"`
-	Weight    int    `json:"weight,omitempty"`
-	PublicKey string `json:"public_key"` // base64 Ed25519 public key
+	Domain         string `json:"domain"`
+	Class          string `json:"class"`
+	Weight         int    `json:"weight,omitempty"`
+	PublicKey      string `json:"public_key"` // base64 Ed25519 public key
+	DashboardURL   string `json:"dashboard_url,omitempty"`
+	DashboardLabel string `json:"dashboard_label,omitempty"`
 }
 
 func (e RegistryEntry) effectiveWeight() int {
@@ -79,11 +81,11 @@ type Target struct {
 }
 
 type Rules struct {
-	MinFreshVoters   int     `json:"min_fresh_voters"`
-	MinDomains       int     `json:"min_domains"`
-	MajorityFraction float64 `json:"majority_fraction"`
-	VoteTTLSeconds   int     `json:"vote_ttl_seconds"`
-	SustainedSeconds int     `json:"sustained_seconds"`
+	MinFreshVoters   int      `json:"min_fresh_voters"`
+	MinDomains       int      `json:"min_domains"`
+	MajorityFraction float64  `json:"majority_fraction"`
+	VoteTTLSeconds   int      `json:"vote_ttl_seconds"`
+	SustainedSeconds int      `json:"sustained_seconds"`
 	VetoDomains      []string `json:"veto_domains,omitempty"`
 }
 
@@ -105,6 +107,8 @@ type Config struct {
 	AdvertiseAddr   string                   `json:"advertise_addr,omitempty"` // IP or "auto-lan"
 	GossipPort      int                      `json:"gossip_port,omitempty"`
 	DashboardBinds  []string                 `json:"dashboard_binds,omitempty"` // host:port list
+	DashboardURL    string                   `json:"dashboard_url,omitempty"`   // advertised to peers for dashboard links
+	DashboardLabel  string                   `json:"dashboard_label,omitempty"` // link label; defaults to voter name
 	IntervalSeconds int                      `json:"interval_seconds,omitempty"`
 	LanOnly         bool                     `json:"lan_only,omitempty"`
 	HomeSubnets     []string                 `json:"home_subnets,omitempty"`
@@ -223,18 +227,18 @@ type Vote struct {
 // ------------------------------------------------------------------- store
 
 type store struct {
-	mu             sync.Mutex
-	cfg            *Config
-	rules          Rules
-	obs            map[string]map[string]Envelope // target -> voter -> envelope
-	nonces         map[string]string              // voter:nonce -> payload hash
-	majoritySince  map[string]time.Time
-	majorityState  map[string]string
-	epoch          int64
-	broadcasts     *memberlist.TransmitLimitedQueue
-	membersFn      func() int
-	accepted       int64
-	rejected       int64
+	mu            sync.Mutex
+	cfg           *Config
+	rules         Rules
+	obs           map[string]map[string]Envelope // target -> voter -> envelope
+	nonces        map[string]string              // voter:nonce -> payload hash
+	majoritySince map[string]time.Time
+	majorityState map[string]string
+	epoch         int64
+	broadcasts    *memberlist.TransmitLimitedQueue
+	membersFn     func() int
+	accepted      int64
+	rejected      int64
 }
 
 func newStore(cfg *Config) *store {
@@ -731,13 +735,55 @@ type observer struct {
 	wg    sync.WaitGroup
 }
 
+// nodeMeta is advertised over gossip so every dashboard can link to the
+// dashboards of the observers currently participating.
+type nodeMeta struct {
+	Voter          string `json:"voter"`
+	Domain         string `json:"domain"`
+	Class          string `json:"class"`
+	DashboardURL   string `json:"dashboard_url,omitempty"`
+	DashboardLabel string `json:"dashboard_label,omitempty"`
+}
+
+// validDashboardURL accepts only absolute http/https URLs with a host and
+// no embedded credentials; anything else is not rendered as a link.
+func validDashboardURL(raw string) bool {
+	if raw == "" || len(raw) > 512 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
+		u.Host != "" && u.User == nil
+}
+
+func (c *Config) dashboardLink() (string, string) {
+	linkURL, label := c.DashboardURL, c.DashboardLabel
+	if entry, ok := c.Registry[c.Voter]; ok {
+		if linkURL == "" {
+			linkURL = entry.DashboardURL
+		}
+		if label == "" {
+			label = entry.DashboardLabel
+		}
+	}
+	if !validDashboardURL(linkURL) {
+		return "", ""
+	}
+	if label == "" {
+		label = c.Voter
+	}
+	return linkURL, label
+}
+
 // memberlist Delegate implementation (on store via observer wrapper).
 type delegate struct{ o *observer }
 
 func (d *delegate) NodeMeta(limit int) []byte {
 	entry := d.o.cfg.Registry[d.o.cfg.Voter]
-	meta, _ := json.Marshal(map[string]string{
-		"voter": d.o.cfg.Voter, "domain": entry.Domain, "class": entry.Class})
+	linkURL, label := d.o.cfg.dashboardLink()
+	meta, _ := json.Marshal(nodeMeta{
+		Voter: d.o.cfg.Voter, Domain: entry.Domain, Class: entry.Class,
+		DashboardURL: linkURL, DashboardLabel: label})
 	if len(meta) > limit {
 		return nil
 	}
@@ -953,9 +999,11 @@ func (o *observer) probeRound() {
 // -------------------------------------------------------------------- HTTP
 
 type MemberView struct {
-	Name    string `json:"name"`
-	Address string `json:"address"`
-	Meta    string `json:"meta,omitempty"`
+	Name           string `json:"name"`
+	Address        string `json:"address"`
+	Meta           string `json:"meta,omitempty"`
+	DashboardURL   string `json:"dashboard_url,omitempty"`
+	DashboardLabel string `json:"dashboard_label,omitempty"`
 }
 
 type Status struct {
@@ -984,9 +1032,30 @@ func (o *observer) status() Status {
 	sort.Strings(st.RegisteredVoters)
 	if o.ml != nil {
 		for _, m := range o.ml.Members() {
-			st.Members = append(st.Members, MemberView{Name: m.Name,
-				Address: m.Address(), Meta: string(m.Meta)})
+			mv := MemberView{Name: m.Name, Address: m.Address(), Meta: string(m.Meta)}
+			var meta nodeMeta
+			if err := json.Unmarshal(m.Meta, &meta); err == nil &&
+				validDashboardURL(meta.DashboardURL) {
+				mv.DashboardURL = meta.DashboardURL
+				mv.DashboardLabel = meta.DashboardLabel
+			}
+			// Registry fallback: links still work for peers that have not
+			// advertised a dashboard URL in gossip metadata yet.
+			if mv.DashboardURL == "" {
+				if entry, ok := o.cfg.Registry[m.Name]; ok &&
+					validDashboardURL(entry.DashboardURL) {
+					mv.DashboardURL = entry.DashboardURL
+					mv.DashboardLabel = entry.DashboardLabel
+				}
+			}
+			if mv.DashboardURL != "" && mv.DashboardLabel == "" {
+				mv.DashboardLabel = m.Name
+			}
+			st.Members = append(st.Members, mv)
 		}
+		sort.Slice(st.Members, func(i, j int) bool {
+			return st.Members[i].Name < st.Members[j].Name
+		})
 	}
 	o.store.mu.Lock()
 	st.Epoch = o.store.epoch
@@ -1009,7 +1078,7 @@ func renderDashboard(st Status) string {
 		ttl = 90
 	}
 	type voterAgg struct {
-		view                    VoterView
+		view                      VoterView
 		up, down, unknown, maxAge int
 	}
 	voters := map[string]*voterAgg{}
@@ -1090,8 +1159,47 @@ func renderDashboard(st Status) string {
 		"select{background:#0e1530;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:6px}" +
 		".sim{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.sim b{font-size:16px}" +
 		"details{color:var(--mut);font-size:12px}summary{cursor:pointer}" +
+		".peers{display:flex;flex-wrap:wrap;gap:6px}.peers a{color:var(--tx);text-decoration:none;" +
+		"border:1px solid var(--line);border-radius:99px;padding:3px 12px;font-size:13px;background:var(--card)}" +
+		".peers a:hover{border-color:var(--acc)}.peers a[aria-current]{background:#1d2c57;border-color:var(--acc);font-weight:600}" +
+		"td a{color:var(--acc);text-decoration:none}td a:hover{text-decoration:underline}" +
 		"</style></head><body><main>")
-	b.WriteString("<header><h1>Cluster Quorum</h1></header>")
+	b.WriteString("<header><h1>Cluster Quorum</h1>")
+	// Peer dashboard links: one per participating gossip member that
+	// advertises a dashboard URL; the current node is marked.
+	peers := make([]MemberView, 0, len(st.Members))
+	for _, m := range st.Members {
+		if validDashboardURL(m.DashboardURL) {
+			peers = append(peers, m)
+		}
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		li, lj := peers[i].DashboardLabel, peers[j].DashboardLabel
+		if li == "" {
+			li = peers[i].Name
+		}
+		if lj == "" {
+			lj = peers[j].Name
+		}
+		return li < lj
+	})
+	if len(peers) > 0 {
+		b.WriteString("<nav class='peers' aria-label='Peer dashboards'>")
+		for _, m := range peers {
+			label := m.DashboardLabel
+			if label == "" {
+				label = m.Name
+			}
+			current := ""
+			if m.Name == st.Node {
+				current = " aria-current='page'"
+			}
+			fmt.Fprintf(&b, "<a href='%s'%s title='%s'>%s</a>",
+				esc(m.DashboardURL), current, esc(m.Name), esc(label))
+		}
+		b.WriteString("</nav>")
+	}
+	b.WriteString("</header>")
 	// KPI cards
 	fmt.Fprintf(&b, "<section class='kpis'>"+
 		"<div class='kpi'><b>%d/%d</b><span>targets majority-up sustained</span></div>"+
@@ -1182,8 +1290,12 @@ func renderDashboard(st Status) string {
 	b.WriteString("<section class='card'><h2>Gossip members</h2><table>" +
 		"<tr><th>Member</th><th>Address</th></tr>")
 	for _, m := range st.Members {
+		name := esc(m.Name)
+		if validDashboardURL(m.DashboardURL) {
+			name = fmt.Sprintf("<a href='%s'>%s</a>", esc(m.DashboardURL), name)
+		}
 		fmt.Fprintf(&b, "<tr><td>%s</td><td class='num'>%s</td></tr>",
-			esc(m.Name), esc(m.Address))
+			name, esc(m.Address))
 	}
 	b.WriteString("</table>")
 	if len(st.RegisteredVoters) > 0 {

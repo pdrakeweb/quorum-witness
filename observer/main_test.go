@@ -201,6 +201,49 @@ func TestDashboardWeights(t *testing.T) {
 	}
 }
 
+func TestDashboardPeerLinks(t *testing.T) {
+	html := renderDashboard(Status{Node: "srv-a", VoteTTLSeconds: 90,
+		Targets: map[string]Decision{},
+		Members: []MemberView{
+			{Name: "srv-a", Address: "192.168.1.10:7946",
+				DashboardURL:   "https://observer-a.example.com/dashboard",
+				DashboardLabel: "observer-a"},
+			{Name: "srv-b", Address: "192.168.1.11:7946",
+				DashboardURL:   "https://observer-b.example.com/dashboard",
+				DashboardLabel: "observer-b"},
+			{Name: "bad", Address: "192.168.1.12:7946",
+				DashboardURL: "javascript:alert(1)", DashboardLabel: "bad"},
+			{Name: "nolink", Address: "192.168.1.13:7946"},
+		}})
+	for _, want := range []string{
+		"href='https://observer-a.example.com/dashboard' aria-current='page'",
+		"href='https://observer-b.example.com/dashboard' title='srv-b'>observer-b</a>",
+		"<a href='https://observer-b.example.com/dashboard'>srv-b</a>",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard missing peer link %q: %s", want, html)
+		}
+	}
+	if strings.Contains(html, "javascript:") {
+		t.Fatalf("invalid dashboard URL rendered: %s", html)
+	}
+}
+
+func TestValidDashboardURL(t *testing.T) {
+	for _, ok := range []string{"https://a.example.com/dashboard",
+		"http://192.168.1.10:8790/dashboard"} {
+		if !validDashboardURL(ok) {
+			t.Fatalf("rejected %q", ok)
+		}
+	}
+	for _, bad := range []string{"", "javascript:alert(1)", "/dashboard",
+		"https://user:pass@a.example.com/", "ftp://a.example.com/"} {
+		if validDashboardURL(bad) {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
 // Three gossiping observers converge on the same signed observations with
 // no aggregator; killing one leaves the other two with full state.
 func TestGossipConvergence(t *testing.T) {

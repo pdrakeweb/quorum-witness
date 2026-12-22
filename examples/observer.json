@@ -1,1 +1,97 @@
-{"advertise_addr":"192.168.1.10","bind_addr":"192.168.1.10","class":"server","cluster_key":"REPLACE_WITH_CLUSTER_KEYGEN_OUTPUT","dashboard_binds":["192.168.1.10:8790"],"gossip_port":7946,"home_subnets":["192.168.1.0/24"],"interval_seconds":30,"lan_gateway":"192.168.1.1","peers":["192.168.1.11:7946","203.0.113.10:7946"],"private_key":"REPLACE_WITH_KEYGEN_PRIVATE_KEY","registry":{"laptop":{"class":"client","domain":"lan","public_key":"REPLACE_WITH_PUBLIC_KEY"},"observer-remote":{"class":"observer","domain":"remote","public_key":"REPLACE_WITH_PUBLIC_KEY"},"server-a":{"class":"server","domain":"lan","public_key":"REPLACE_WITH_PUBLIC_KEY"},"server-b":{"class":"server","domain":"lan","public_key":"REPLACE_WITH_PUBLIC_KEY"}},"rules":{"majority_fraction":0.5,"min_domains":2,"min_fresh_voters":3,"sustained_seconds":90,"vote_ttl_seconds":90},"targets":{"app-host":{"probes":[{"host":"192.168.1.10","port":22,"timeout_seconds":3,"type":"tcp"},{"expect_status":[200],"timeout_seconds":4,"type":"http","url":"http://192.168.1.10:8080/"}],"rules":{"veto_domains":["lan"]}},"dns":{"probes":[{"host":"192.168.1.53","qname":"example.com","timeout_seconds":3,"type":"dns"}]},"gateway":{"probes":[{"host":"192.168.1.1","port":443,"timeout_seconds":3,"type":"tcp"}]}},"voter":"server-a"}
+{
+  "advertise_addr": "192.168.1.10",
+  "bind_addr": "192.168.1.10",
+  "class": "server",
+  "cluster_key": "REPLACE_WITH_CLUSTER_KEYGEN_OUTPUT",
+  "dashboard_binds": [
+    "192.168.1.10:8790"
+  ],
+  "dashboard_label": "observer-a",
+  "dashboard_url": "https://observer-a.example.com/dashboard",
+  "gossip_port": 7946,
+  "home_subnets": [
+    "192.168.1.0/24"
+  ],
+  "interval_seconds": 30,
+  "lan_gateway": "192.168.1.1",
+  "peers": [
+    "192.168.1.11:7946",
+    "203.0.113.10:7946"
+  ],
+  "private_key": "REPLACE_WITH_KEYGEN_PRIVATE_KEY",
+  "registry": {
+    "laptop": {
+      "class": "client",
+      "domain": "lan",
+      "public_key": "REPLACE_WITH_PUBLIC_KEY"
+    },
+    "observer-remote": {
+      "class": "observer",
+      "domain": "remote",
+      "public_key": "REPLACE_WITH_PUBLIC_KEY"
+    },
+    "server-a": {
+      "class": "server",
+      "domain": "lan",
+      "public_key": "REPLACE_WITH_PUBLIC_KEY"
+    },
+    "server-b": {
+      "class": "server",
+      "domain": "lan",
+      "public_key": "REPLACE_WITH_PUBLIC_KEY"
+    }
+  },
+  "rules": {
+    "majority_fraction": 0.5,
+    "min_domains": 2,
+    "min_fresh_voters": 3,
+    "sustained_seconds": 90,
+    "vote_ttl_seconds": 90
+  },
+  "targets": {
+    "app-host": {
+      "probes": [
+        {
+          "host": "192.168.1.10",
+          "port": 22,
+          "timeout_seconds": 3,
+          "type": "tcp"
+        },
+        {
+          "expect_status": [
+            200
+          ],
+          "timeout_seconds": 4,
+          "type": "http",
+          "url": "http://192.168.1.10:8080/"
+        }
+      ],
+      "rules": {
+        "veto_domains": [
+          "lan"
+        ]
+      }
+    },
+    "dns": {
+      "probes": [
+        {
+          "host": "192.168.1.53",
+          "qname": "example.com",
+          "timeout_seconds": 3,
+          "type": "dns"
+        }
+      ]
+    },
+    "gateway": {
+      "probes": [
+        {
+          "host": "192.168.1.1",
+          "port": 443,
+          "timeout_seconds": 3,
+          "type": "tcp"
+        }
+      ]
+    }
+  },
+  "voter": "server-a"
+}
