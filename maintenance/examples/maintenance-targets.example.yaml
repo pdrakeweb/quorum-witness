@@ -1,0 +1,29 @@
+# Generic (scrubbed) votable-target registry example.
+# mode: report-only = proposals/votes/audit only, actuation always refused.
+#       votable     = execute proposals allowed (still needs operator +
+#                     server execute_enabled + approved weighted majority).
+# Every target names its standby mapping; a target with no standby can
+# only ever be report-only (a vote to fail away to nowhere is a hold).
+voters:
+  - {name: server-a, weight: 2, domain: lan}
+  - {name: server-b, weight: 2, domain: lan}
+  - {name: observer-remote, weight: 3, domain: remote}
+targets:
+  - name: app-host
+    scope: vm
+    host: hypervisor-1
+    standby: [app-host-standby]
+    mode: report-only
+    hooks: [pre-shutdown, healthcheck]
+  - name: dns
+    scope: service
+    host: server-a
+    standby: [dns-2, dns-3]      # native sync; vote records intent only
+    mode: report-only
+    hooks: [pre-shutdown]
+  - name: example-container
+    scope: container
+    host: server-a
+    standby: [server-b]
+    mode: report-only            # flip to votable after a dry-run drill
+    hooks: [compose-update, healthcheck]

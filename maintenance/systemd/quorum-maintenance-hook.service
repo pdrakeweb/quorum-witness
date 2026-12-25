@@ -1,0 +1,18 @@
+[Unit]
+Description=Quorum maintenance pre-shutdown hook (report intent, request vote)
+# Runs at shutdown: ExecStop fires, bounded wait, never blocks shutdown
+# past QUORUM_HOOK_TIMEOUT. Report-only/dry-run unless configured otherwise.
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/quorum-maintenance/hook.env
+ExecStart=/bin/true
+ExecStop=/opt/quorum-maintenance/hooks/quorum-maintenance-hook.sh pre-shutdown
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

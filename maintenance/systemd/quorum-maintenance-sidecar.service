@@ -1,0 +1,18 @@
+[Unit]
+Description=Quorum maintenance proposal/vote sidecar (authenticated, LAN/tailnet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/quorum-maintenance/quorumctl.py --config /etc/quorum-maintenance/config.json serve
+Restart=on-failure
+RestartSec=5
+# Hardening: keys/state under /etc and /var/lib only.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/quorum-maintenance
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

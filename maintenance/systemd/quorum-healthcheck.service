@@ -1,0 +1,8 @@
+[Unit]
+Description=Quorum healthcheck self-drain tick (hysteresis + flap suppression)
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/quorum-maintenance/hook.env
+ExecStart=/opt/quorum-maintenance/hooks/quorum-maintenance-hook.sh health
