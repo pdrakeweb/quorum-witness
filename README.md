@@ -12,6 +12,7 @@ verdict locally. No majority means hold; the current primary stays primary.
 - `server`: 2
 - `client`: 1, LAN-only abstention off the home network
 - `witness`: 0.5, lightweight ESP32 observation source (see below)
+- `operator`: 0, maintenance-override identity only; never probes or votes
 
 Weights, class, and failure domain come from the local registry, never
 from the wire. A remote-only down majority can be vetoed by fresh LAN
@@ -44,4 +45,17 @@ most 4 KB, one UDP socket, staggered nonblocking TCP probes.
 
 `go test ./...` in `observer/`, including weighted quorum, LAN veto,
 signed-observation tamper/replay, gossip convergence, dashboard weights,
-and ESP32 witness packet ingestion.
+ESP32 witness packet ingestion, and maintenance proposal/vote/expiry/
+replay/conflict/no-majority/failback simulation.
+
+## Planned maintenance and failback
+
+Signed maintenance proposals, observer readiness votes (quorum majority,
+standby sync fresh, fencing proven, no schedule conflict), approved
+schedule state, an execution-trigger hook interface for a failover
+coordinator, failure-verdict suppression during the window, and
+member-back plus health-soak-gated failback proposals. No readiness
+majority means hold/postpone. Operator override is planned-window only
+and requires fencing proven. The feature is inert unless enabled in
+config, readiness inputs fail closed, and the hook is dry-run unless
+explicitly enabled. See `MAINTENANCE.md`.

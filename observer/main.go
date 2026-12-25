@@ -37,7 +37,7 @@ import (
 
 const version = 2
 
-var classWeights = map[string]float64{"observer": 3, "server": 2, "client": 1, "witness": 0.5}
+var classWeights = map[string]float64{"observer": 3, "server": 2, "client": 1, "witness": 0.5, "operator": 0}
 
 // ------------------------------------------------------------------ config
 
@@ -126,6 +126,7 @@ type Config struct {
 	HomeSubnets     []string                 `json:"home_subnets,omitempty"`
 	LanGateway      string                   `json:"lan_gateway,omitempty"`
 	ESP32Witness    *ESP32WitnessConfig      `json:"esp32_witness,omitempty"`
+	Maintenance     *MaintenanceConfig       `json:"maintenance,omitempty"`
 }
 
 func (c *Config) rules() Rules {
@@ -283,10 +284,19 @@ type store struct {
 	majoritySince map[string]time.Time
 	majorityState map[string]string
 	epoch         int64
-	broadcasts    *memberlist.TransmitLimitedQueue
-	membersFn     func() int
-	accepted      int64
-	rejected      int64
+	// maintenance state (maintenance.go)
+	proposals           map[string]SignedProposal
+	readiness           map[string]map[string]SignedReadinessVote
+	memberBack          map[string]SignedMemberBack
+	executions          map[string]SignedExecution
+	maintRecords        map[string]*maintRecord
+	maintNonces         map[string]string
+	maintEpoch          int64
+	maintCompletedEpoch int64
+	broadcasts          *memberlist.TransmitLimitedQueue
+	membersFn           func() int
+	accepted            int64
+	rejected            int64
 }
 
 func newStore(cfg *Config) *store {
@@ -296,6 +306,7 @@ func newStore(cfg *Config) *store {
 		witnessSeq:    map[string]uint32{},
 		majoritySince: map[string]time.Time{},
 		majorityState: map[string]string{}}
+	s.initMaintenance()
 	s.broadcasts = &memberlist.TransmitLimitedQueue{
 		NumNodes: func() int {
 			if s.membersFn != nil {
@@ -471,6 +482,8 @@ type Decision struct {
 	Majority         string      `json:"majority,omitempty"`
 	Sustained        bool        `json:"sustained"`
 	FailoverEligible bool        `json:"failover_eligible"`
+	Maintenance      bool        `json:"maintenance,omitempty"`
+	MaintenanceID    string      `json:"maintenance_id,omitempty"`
 	FailbackEligible bool        `json:"failback_eligible"`
 	FreshVoters      int         `json:"fresh_voters"`
 	DecisiveVoters   int         `json:"decisive_voters"`
@@ -639,6 +652,15 @@ func (s *store) decision(target string, now time.Time) Decision {
 	d.Epoch = s.epoch
 	d.EvaluatedAt = float64(now.Unix())
 	s.mu.Unlock()
+	if id, suppressed := s.maintenanceSuppresses(target, now); suppressed {
+		d.Maintenance = true
+		d.MaintenanceID = id
+		d.Verdict = "maintenance_hold"
+		d.FailoverEligible = false
+		d.FailbackEligible = false
+		d.Reasons = append(d.Reasons,
+			"approved maintenance "+id+" in progress; failure verdict suppressed")
+	}
 	return d
 }
 
@@ -806,13 +828,14 @@ func onHomeLAN(cfg *Config, sourceIP string) bool {
 // ---------------------------------------------------------------- observer
 
 type observer struct {
-	cfg   *Config
-	key   ed25519.PrivateKey
-	store *store
-	ml    *memberlist.Memberlist
-	log   *log.Logger
-	done  chan struct{}
-	wg    sync.WaitGroup
+	cfg    *Config
+	key    ed25519.PrivateKey
+	store  *store
+	ml     *memberlist.Memberlist
+	log    *log.Logger
+	done   chan struct{}
+	wg     sync.WaitGroup
+	hookWG sync.WaitGroup
 }
 
 // nodeMeta is advertised over gossip so every dashboard can link to the
@@ -871,10 +894,7 @@ func (d *delegate) NodeMeta(limit int) []byte {
 }
 
 func (d *delegate) NotifyMsg(msg []byte) {
-	var env Envelope
-	if err := json.Unmarshal(msg, &env); err == nil {
-		d.o.store.accept(env, time.Now(), false)
-	}
+	d.o.store.acceptGossip(msg, time.Now())
 }
 
 func (d *delegate) GetBroadcasts(overhead, limit int) [][]byte {
@@ -882,16 +902,23 @@ func (d *delegate) GetBroadcasts(overhead, limit int) [][]byte {
 }
 
 func (d *delegate) LocalState(join bool) []byte {
-	raw, _ := json.Marshal(d.o.store.allEnvelopes())
+	raw, _ := json.Marshal(d.o.store.syncState())
 	return raw
 }
 
 func (d *delegate) MergeRemoteState(buf []byte, join bool) {
+	now := time.Now()
+	var st syncState
+	if err := json.Unmarshal(buf, &st); err == nil &&
+		(len(st.Observations) > 0 || len(st.Proposals) > 0) {
+		d.o.store.mergeSyncState(st, now)
+		return
+	}
+	// Older observers send a bare observation array.
 	var envs []Envelope
 	if err := json.Unmarshal(buf, &envs); err != nil {
 		return
 	}
-	now := time.Now()
 	for _, env := range envs {
 		d.o.store.accept(env, now, false)
 	}
@@ -927,6 +954,9 @@ func newObserver(cfg *Config) (*observer, error) {
 
 func (o *observer) start() error {
 	cfg := o.cfg
+	if err := o.store.loadMaintenanceState(); err != nil {
+		o.log.Printf("maintenance state load: %v (continuing empty)", err)
+	}
 	advertise := cfg.AdvertiseAddr
 	if advertise == "auto-lan" {
 		advertise = routeSourceIP(cfg.LanGateway)
@@ -1018,6 +1048,7 @@ func (o *observer) start() error {
 				for target := range cfg.Targets {
 					o.store.decision(target, now)
 				}
+				o.maintenanceTick(now)
 			}
 		}
 	}()
@@ -1049,6 +1080,7 @@ func (o *observer) stop() {
 		o.ml.Shutdown()
 	}
 	o.wg.Wait()
+	o.hookWG.Wait()
 }
 
 func (o *observer) probeRound() {
@@ -1097,6 +1129,8 @@ type Status struct {
 	Targets          map[string]Decision `json:"targets"`
 	Accepted         int64               `json:"accepted_observations"`
 	Rejected         int64               `json:"rejected_observations"`
+	Maintenance      []MaintenanceView   `json:"maintenance"`
+	MaintenanceEpoch int64               `json:"maintenance_epoch"`
 	VoteTTLSeconds   int                 `json:"vote_ttl_seconds"`
 	SustainedSeconds int                 `json:"sustained_seconds"`
 }
@@ -1140,6 +1174,8 @@ func (o *observer) status() Status {
 			return st.Members[i].Name < st.Members[j].Name
 		})
 	}
+	st.Maintenance = o.store.maintenanceViews(now)
+	st.MaintenanceEpoch, _ = o.store.maintenanceEpoch()
 	o.store.mu.Lock()
 	st.Epoch = o.store.epoch
 	st.Accepted = o.store.accepted
@@ -1322,6 +1358,34 @@ func renderDashboard(st Status) string {
 			d.UpWeight, d.DownWeight, d.TotalWeight)
 	}
 	b.WriteString("</table><div class='legend'><i class='bu'></i>up<i class='bd'></i>down<i class='bk'></i>unknown/abstain</div></section>")
+	// Maintenance proposals: status + ready-weight bars + vote counts.
+	if len(st.Maintenance) > 0 {
+		fmt.Fprintf(&b, "<section class='card'><h2>Maintenance &mdash; epoch %d</h2><table>"+
+			"<tr><th>Kind / target</th><th>Status</th><th>Window (UTC)</th><th>Ready weight</th><th class='num'>Votes</th></tr>",
+			st.MaintenanceEpoch)
+		for _, m := range st.Maintenance {
+			pill := "p-hold"
+			switch m.Status {
+			case "approved_scheduled", "trigger_due", "executing", "maintenance_active", "completed":
+				pill = "p-up"
+			case "postponed", "expired", "execution_failed":
+				pill = "p-down"
+			}
+			win := time.Unix(m.WindowStart, 0).UTC().Format("01-02 15:04") + "&ndash;" +
+				time.Unix(m.WindowEnd, 0).UTC().Format("15:04")
+			fmt.Fprintf(&b, "<tr><td><b>%s</b> %s<div class='sub'>%s &rarr; %s &middot; epoch %d</div></td>"+
+				"<td><span class='pill %s'>%s</span></td><td class='num'>%s</td>"+
+				"<td><div class='bar' title='ready %.1f%%'><i class='bu' style='width:%.1f%%'></i>"+
+				"<i class='bk' style='width:%.1f%%'></i></div></td>"+
+				"<td class='num'>%d/%d ready<br>%g/%g wt</td></tr>",
+				esc(m.Kind), esc(m.Target), esc(strings.Join(m.Services, ", ")),
+				esc(m.PreferredStandby), m.Epoch, pill, esc(m.Status), win,
+				pct(m.ReadyWeight, m.TotalWeight), pct(m.ReadyWeight, m.TotalWeight),
+				pct(m.TotalWeight-m.ReadyWeight, m.TotalWeight),
+				m.ReadyVotes, m.FreshVotes, m.ReadyWeight, m.TotalWeight)
+		}
+		b.WriteString("</table></section>")
+	}
 	// Drop-voter simulator (client-side, from embedded decisions)
 	raw, _ := json.Marshal(st.Targets)
 	b.WriteString("<section class='card'><h2>Drop-voter simulator</h2><div class='sim'>" +
@@ -1418,6 +1482,44 @@ func (o *observer) httpHandler() http.Handler {
 		}
 		writeJSON(w, 200, o.store.decision(target, time.Now()))
 	})
+	mux.HandleFunc("/maintenance", func(w http.ResponseWriter, r *http.Request) {
+		epoch, completed := o.store.maintenanceEpoch()
+		writeJSON(w, 200, map[string]any{
+			"enabled": o.cfg.maintenance().Enabled, "epoch": epoch,
+			"completed_epoch": completed,
+			"proposals":       o.store.maintenanceViews(time.Now())})
+	})
+	// Signed submissions; the Ed25519 signature is the authentication.
+	submit := func(decode func([]byte) bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				writeJSON(w, 405, map[string]string{"error": "POST only"})
+				return
+			}
+			raw, err := io.ReadAll(io.LimitReader(r.Body, 65536))
+			if err != nil || !decode(raw) {
+				writeJSON(w, 409, map[string]string{"error": "rejected: invalid, stale, replayed, or conflicting"})
+				return
+			}
+			writeJSON(w, 202, map[string]any{"accepted": true,
+				"proposals": o.store.maintenanceViews(time.Now())})
+		}
+	}
+	mux.HandleFunc("/maintenance/propose", submit(func(raw []byte) bool {
+		var sp SignedProposal
+		return json.Unmarshal(raw, &sp) == nil &&
+			o.store.acceptProposal(sp, time.Now(), true)
+	}))
+	mux.HandleFunc("/maintenance/vote", submit(func(raw []byte) bool {
+		var sv SignedReadinessVote
+		return json.Unmarshal(raw, &sv) == nil &&
+			o.store.acceptReadinessVote(sv, time.Now(), true)
+	}))
+	mux.HandleFunc("/maintenance/member-back", submit(func(raw []byte) bool {
+		var sb SignedMemberBack
+		return json.Unmarshal(raw, &sb) == nil &&
+			o.store.acceptMemberBack(sb, time.Now(), true)
+	}))
 	return mux
 }
 
@@ -1425,7 +1527,7 @@ func (o *observer) httpHandler() http.Handler {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision>")
+		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision|propose-maintenance|member-back|maintenance>")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -1482,8 +1584,14 @@ func main() {
 		}
 	case "decision":
 		os.Exit(decisionCLI(os.Args[2:]))
+	case "propose-maintenance":
+		os.Exit(proposeCLI(os.Args[2:]))
+	case "member-back":
+		os.Exit(memberBackCLI(os.Args[2:]))
+	case "maintenance":
+		os.Exit(maintenanceCLI(os.Args[2:]))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision>")
+		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision|propose-maintenance|member-back|maintenance>")
 		os.Exit(2)
 	}
 }
@@ -1550,4 +1658,136 @@ func decisionCLI(args []string) int {
 		return 0
 	}
 	return 1
+}
+
+// ------------------------------------------------------- maintenance CLI
+
+func postSigned(url string, v any) int {
+	raw, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(raw))
+	if url == "" {
+		return 0
+	}
+	resp, err := http.Post(strings.TrimRight(url, "/"), "application/json",
+		strings.NewReader(string(raw)))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	fmt.Printf("%s %s\n", resp.Status, body)
+	if resp.StatusCode != 202 {
+		return 1
+	}
+	return 0
+}
+
+// proposeCLI signs a maintenance or failback proposal with this node's
+// key and prints it, or POSTs it to an observer with --url.
+func proposeCLI(args []string) int {
+	fs := flag.NewFlagSet("propose-maintenance", flag.ExitOnError)
+	configPath := fs.String("config", "", "observer config JSON (signing key)")
+	kind := fs.String("kind", "maintenance", "maintenance|failback")
+	target := fs.String("target", "", "target member/host")
+	standby := fs.String("standby", "", "preferred standby voter")
+	parent := fs.String("parent", "", "parent proposal ID (failback)")
+	start := fs.String("start", "", "window start RFC3339")
+	end := fs.String("end", "", "window end RFC3339")
+	epoch := fs.Int64("epoch", 0, "proposal epoch (must exceed completed epoch)")
+	reason := fs.String("reason", "", "reason")
+	override := fs.Bool("override", false, "operator override (planned only)")
+	fencing := fs.Bool("fencing-proven", false, "fencing proven (required with --override)")
+	url := fs.String("url", "", "observer base URL to POST to")
+	var services stringList
+	fs.Var(&services, "service", "service name (repeatable)")
+	fs.Parse(args)
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	key, err := cfg.privateKey()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	startT, err1 := time.Parse(time.RFC3339, *start)
+	endT, err2 := time.Parse(time.RFC3339, *end)
+	if err1 != nil || err2 != nil || *target == "" || *standby == "" ||
+		len(services) == 0 || *epoch <= 0 {
+		fmt.Fprintln(os.Stderr, "need --target --standby --service --start --end --epoch")
+		return 2
+	}
+	now := time.Now()
+	p := MaintenanceProposal{
+		V: maintenanceVersion, Kind: *kind, Proposer: cfg.Voter,
+		Target: *target, Services: services, PreferredStandby: *standby,
+		ParentID: *parent, WindowStart: startT.Unix(), WindowEnd: endT.Unix(),
+		Epoch: *epoch, Nonce: randomNonce(), IssuedAt: now.Unix(),
+		ExpiresAt: startT.Unix(), Override: *override,
+		FencingProven: *fencing, Reason: *reason,
+	}
+	postURL := ""
+	if *url != "" {
+		postURL = strings.TrimRight(*url, "/") + "/maintenance/propose"
+	}
+	return postSigned(postURL, signProposal(key, p))
+}
+
+func memberBackCLI(args []string) int {
+	fs := flag.NewFlagSet("member-back", flag.ExitOnError)
+	configPath := fs.String("config", "", "observer config JSON (signing key)")
+	proposal := fs.String("proposal", "", "maintenance proposal ID")
+	healthySince := fs.String("healthy-since", "", "healthy since RFC3339 (default now)")
+	url := fs.String("url", "", "observer base URL to POST to")
+	fs.Parse(args)
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	key, err := cfg.privateKey()
+	if err != nil || *proposal == "" {
+		fmt.Fprintln(os.Stderr, "need --config and --proposal")
+		return 2
+	}
+	now := time.Now()
+	since := now
+	if *healthySince != "" {
+		if since, err = time.Parse(time.RFC3339, *healthySince); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+	}
+	r := MemberBackReport{V: maintenanceVersion, ProposalID: *proposal,
+		Member: cfg.Voter, HealthySince: since.Unix(), TS: now.Unix(),
+		Nonce: randomNonce()}
+	postURL := ""
+	if *url != "" {
+		postURL = strings.TrimRight(*url, "/") + "/maintenance/member-back"
+	}
+	return postSigned(postURL, signMemberBack(key, r))
+}
+
+func maintenanceCLI(args []string) int {
+	fs := flag.NewFlagSet("maintenance", flag.ExitOnError)
+	url := fs.String("url", "", "observer base URL")
+	fs.Parse(args)
+	if *url == "" {
+		fmt.Fprintln(os.Stderr, "need --url")
+		return 2
+	}
+	resp, err := http.Get(strings.TrimRight(*url, "/") + "/maintenance")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	fmt.Println(string(body))
+	if resp.StatusCode != 200 {
+		return 1
+	}
+	return 0
 }

@@ -30,6 +30,29 @@
   ],
   "interval_seconds": 30,
   "lan_gateway": "192.168.1.1",
+  "maintenance": {
+    "enabled": false,
+    "execute_lead_seconds": 900,
+    "health_soak_seconds": 600,
+    "hook_append_services": true,
+    "hook_command": [
+      "failoverctl.py",
+      "--config",
+      "/etc/failover/config.json",
+      "--execute",
+      "{direction}",
+      "--planned",
+      "--reason",
+      "{reason}"
+    ],
+    "hook_dry_run": true,
+    "override_voters": [
+      "operator"
+    ],
+    "readiness_file": "/etc/quorum-witness/readiness.json",
+    "standby_sync_max_age_seconds": 900,
+    "state_file": "/var/lib/quorum-witness/maintenance-state.json"
+  },
   "peers": [
     "192.168.1.11:7946",
     "203.0.113.10:7946"
@@ -49,6 +72,11 @@
     "observer-remote": {
       "class": "observer",
       "domain": "remote",
+      "public_key": "REPLACE_WITH_PUBLIC_KEY"
+    },
+    "operator": {
+      "class": "operator",
+      "domain": "lan",
       "public_key": "REPLACE_WITH_PUBLIC_KEY"
     },
     "server-a": {
