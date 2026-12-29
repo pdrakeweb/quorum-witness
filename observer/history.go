@@ -422,18 +422,8 @@ func renderHistory(stats map[string]any, events []HistoryEvent) string {
 			"document.getElementById('out').textContent=lines.join('\\n')||'no snapshot';});}" +
 			"s.oninput=show;show();</script>")
 	}
-	b.WriteString("<section class='card'><table><tr><th>Time</th><th>Type</th><th>Target</th><th>Voter</th><th>State</th><th>Detail</th></tr>")
-	start := 0
-	if len(events) > 300 {
-		start = len(events) - 300
-	}
-	for i := len(events) - 1; i >= start; i-- {
-		e := events[i]
-		fmt.Fprintf(&b, "<tr><td class='num'>%s</td><td><span class='pill'>%s</span></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>",
-			time.Unix(e.TS, 0).Format("01-02 15:04:05"), esc(e.Type), esc(e.Target),
-			esc(e.Voter), esc(e.State), esc(e.Detail))
-	}
-	b.WriteString("</table></section></main></body></html>")
+	b.WriteString(eventHistorySection(events))
+	b.WriteString("</main></body></html>")
 	return b.String()
 }
 
@@ -519,4 +509,63 @@ func historyCLI(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// eventHistorySection: bottom-of-page browsable event history (failovers,
+// re-votes/verdicts, fail-backs, suspected outages, proposals, member
+// join/leave, snapshots) with search, type/target filters, pagination.
+// Table-first, no paragraphs. Snapshot payloads stripped for page size.
+func eventHistorySection(events []HistoryEvent) string {
+	stripped := make([]HistoryEvent, len(events))
+	for i, e := range events {
+		e.Data = nil
+		stripped[i] = e
+	}
+	raw, _ := json.Marshal(stripped)
+	var b strings.Builder
+	b.WriteString("<section class='card' id='event-history'><h2>Event history &mdash; 48h</h2>" +
+		"<div class='eh-controls'>" +
+		"<input id='eh-q' type='search' placeholder='Search events' aria-label='Search events'>" +
+		"<select id='eh-type' aria-label='Event type'><option value=''>all types</option></select>" +
+		"<select id='eh-target' aria-label='Target'><option value=''>all targets</option></select>" +
+		"<select id='eh-size' aria-label='Page size'><option>25</option><option selected>50</option><option>100</option><option>250</option></select>" +
+		"<button id='eh-prev' type='button'>&larr; newer</button>" +
+		"<span id='eh-page'></span>" +
+		"<button id='eh-next' type='button'>older &rarr;</button>" +
+		"<a href='/history'>replay</a></div>" +
+		"<div class='eh-scroll'><table><thead><tr><th>Time</th><th>Event</th><th>Target</th><th>Voter</th><th>State</th><th>Detail</th></tr></thead>" +
+		"<tbody id='eh-body'></tbody></table></div></section>" +
+		"<style>.eh-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}" +
+		".eh-controls input,.eh-controls select,.eh-controls button{background:#0e1530;color:var(--tx,#e8ecf8);border:1px solid var(--line,#263154);border-radius:8px;padding:6px}" +
+		".eh-scroll{max-height:560px;overflow:auto}.eh-scroll thead th{position:sticky;top:0;background:var(--card,#141b31)}" +
+		".eh-down{color:#ff8a8e}.eh-up{color:#5eeaa0}</style>")
+	fmt.Fprintf(&b, "<script>var EH=%s;", strings.ReplaceAll(string(raw), "</", "<\\/"))
+	b.WriteString("EH.sort(function(a,b){return b.ts-a.ts||b.seq-a.seq});" +
+		"var labels={verdict:'re-vote / verdict',execution:'failover / failback execution',member_back:'failback request',proposal:'maintenance proposal',readiness_vote:'readiness vote',maintenance_status:'maintenance status',observation:'observation',member:'member join/leave',snapshot:'snapshot'};" +
+		"function fill(id,key){var s=document.getElementById(id),seen={};EH.forEach(function(e){if(e[key])seen[e[key]]=1});" +
+		"Object.keys(seen).sort().forEach(function(v){var o=document.createElement('option');o.value=v;o.textContent=(labels[v]||v);s.appendChild(o)});}" +
+		"fill('eh-type','type');fill('eh-target','target');" +
+		"var page=0,dirty=false;" +
+		"function esc(s){return String(s||'').replace(/[&<>\"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]})}" +
+		"function filtered(){var q=document.getElementById('eh-q').value.toLowerCase()," +
+		"t=document.getElementById('eh-type').value,g=document.getElementById('eh-target').value;" +
+		"return EH.filter(function(e){if(t&&e.type!==t)return false;if(g&&e.target!==g)return false;" +
+		"if(!q)return true;return (e.type+' '+(labels[e.type]||'')+' '+(e.target||'')+' '+(e.voter||'')+' '+(e.state||'')+' '+(e.detail||'')).toLowerCase().indexOf(q)>=0;});}" +
+		"function draw(){var rows=filtered(),size=+document.getElementById('eh-size').value," +
+		"pages=Math.max(1,Math.ceil(rows.length/size));if(page>=pages)page=pages-1;if(page<0)page=0;" +
+		"var html='';rows.slice(page*size,(page+1)*size).forEach(function(e){" +
+		"var cls=e.state==='down'?'eh-down':(e.state==='up'?'eh-up':'');" +
+		"var suspected=(e.type==='observation'&&e.state==='down')?'suspected outage':(labels[e.type]||e.type);" +
+		"html+='<tr><td class=\"num\">'+esc(new Date(e.ts*1000).toLocaleString())+'</td><td><span class=\"pill\">'+esc(suspected)+'</span></td><td>'+esc(e.target)+'</td><td>'+esc(e.voter)+'</td><td class=\"'+cls+'\">'+esc(e.state)+'</td><td>'+esc(e.detail)+'</td></tr>';});" +
+		"document.getElementById('eh-body').innerHTML=html||'<tr><td colspan=\"6\">no events</td></tr>';" +
+		"document.getElementById('eh-page').textContent=rows.length+' events \\u00b7 page '+(page+1)+'/'+pages;" +
+		"document.getElementById('eh-prev').disabled=page===0;document.getElementById('eh-next').disabled=page>=pages-1;}" +
+		"['eh-q','eh-type','eh-target','eh-size'].forEach(function(id){document.getElementById(id).addEventListener('input',function(){dirty=true;page=0;draw()})});" +
+		"document.getElementById('eh-prev').onclick=function(){dirty=true;page--;draw()};" +
+		"document.getElementById('eh-next').onclick=function(){dirty=true;page++;draw()};" +
+		"draw();window.__ehDirty=function(){return dirty};})();</script>")
+	// fix: wrap script body in IIFE opening
+	s := b.String()
+	s = strings.Replace(s, "<script>var EH=", "<script>(function(){var EH=", 1)
+	return s
 }
