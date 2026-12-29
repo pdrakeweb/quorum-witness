@@ -1230,7 +1230,9 @@ func (o *observer) status() Status {
 
 // renderDashboard is chart/table-first: KPI cards, weighted target bars,
 // vote-age bars, voter/member tables, drop-voter simulator. Minimal prose.
-func renderDashboard(st Status) string {
+func renderDashboard(st Status) string { return renderDashboardEvents(st, nil) }
+
+func renderDashboardEvents(st Status, events []HistoryEvent) string {
 	names := make([]string, 0, len(st.Targets))
 	for name := range st.Targets {
 		names = append(names, name)
@@ -1294,7 +1296,7 @@ func renderDashboard(st Status) string {
 	var b strings.Builder
 	b.WriteString("<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
 		"<meta name='viewport' content='width=device-width,initial-scale=1'>" +
-		"<meta http-equiv='refresh' content='15'><title>Cluster Quorum</title><style>" +
+		"<title>Cluster Quorum</title><style>" +
 		":root{color-scheme:dark;--bg:#0b1020;--card:#141b31;--line:#263154;--tx:#e8ecf8;--mut:#93a0c2;" +
 		"--up:#2fbf71;--down:#e5484d;--unk:#5b6a8c;--acc:#5b8cff}" +
 		"*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);" +
@@ -1493,7 +1495,9 @@ func renderDashboard(st Status) string {
 		fmt.Fprintf(&b, "<details><summary>Registered voters (%d)</summary>%s</details>",
 			len(st.RegisteredVoters), esc(strings.Join(st.RegisteredVoters, ", ")))
 	}
-	b.WriteString("</section></div></div></main></body></html>")
+	b.WriteString("</section></div></div>")
+	b.WriteString(eventHistorySection(events))
+	b.WriteString("<script>setTimeout(function(){if(!(window.__ehDirty&&window.__ehDirty()))location.reload()},15000)</script></main></body></html>")
 	return b.String()
 }
 
@@ -1507,7 +1511,7 @@ func (o *observer) httpHandler() http.Handler {
 	}
 	dashboard := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		io.WriteString(w, renderDashboard(o.status()))
+		io.WriteString(w, renderDashboardEvents(o.status(), o.store.history.query(historyQuery{From: time.Now().Add(-48 * time.Hour).Unix(), Limit: 10000})))
 	}
 	mux.HandleFunc("/", dashboard)
 	mux.HandleFunc("/dashboard", dashboard)
