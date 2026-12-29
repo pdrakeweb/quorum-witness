@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -60,5 +61,30 @@ func TestHistoryDisabled(t *testing.T) {
 	h.record(HistoryEvent{Type: "verdict"})
 	if len(h.query(historyQuery{})) != 0 {
 		t.Fatal("disabled history recorded")
+	}
+}
+
+func TestEventHistorySection(t *testing.T) {
+	events := []HistoryEvent{
+		{Seq: 1, TS: 1000, Type: "observation", Target: "prometheus", Voter: "failover1", State: "down", Detail: "timeout"},
+		{Seq: 2, TS: 2000, Type: "verdict", Target: "prometheus", State: "majority_down_sustained"},
+		{Seq: 3, TS: 3000, Type: "execution", Target: "docker-vm", State: "completed", Detail: "failback"},
+		{Seq: 4, TS: 4000, Type: "snapshot", Data: []byte(`{"secret":"x"}`)},
+	}
+	html := eventHistorySection(events)
+	for _, want := range []string{"Event history", "eh-q", "eh-type", "eh-target", "eh-prev", "eh-next", "suspected outage", "re-vote / verdict", "prometheus"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("missing %q", want)
+		}
+	}
+	if strings.Contains(html, "secret") {
+		t.Fatal("snapshot payload leaked into page")
+	}
+	dash := renderDashboardEvents(Status{Node: "srv-a", VoteTTLSeconds: 90}, events)
+	if !strings.Contains(dash, "id='event-history'") {
+		t.Fatal("dashboard missing bottom event history")
+	}
+	if strings.Index(dash, "Gossip members") > strings.Index(dash, "event-history") {
+		t.Fatal("event history not at bottom")
 	}
 }
