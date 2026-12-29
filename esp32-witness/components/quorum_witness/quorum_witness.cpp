@@ -139,7 +139,7 @@ bool QuorumWitnessComponent::wifi_connected_() const {
 
 int8_t QuorumWitnessComponent::wifi_rssi_() const {
   return wifi::global_wifi_component != nullptr
-             ? wifi::global_wifi_component->get_rssi()
+             ? wifi::global_wifi_component->wifi_rssi()
              : 0;
 }
 

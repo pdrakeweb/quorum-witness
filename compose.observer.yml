@@ -5,7 +5,7 @@
 services:
   quorum-observer:
     build: .
-    image: quorum-witness:6
+    image: quorum-witness:7
     container_name: quorum-observer
     restart: unless-stopped
     network_mode: host
@@ -14,4 +14,8 @@ services:
     security_opt: [no-new-privileges:true]
     volumes:
       - ./observer.json:/config/observer.json:ro
+      - quorum-history:/var/lib/quorum-witness
     command: ["run", "--config", "/config/observer.json"]
+
+volumes:
+  quorum-history:

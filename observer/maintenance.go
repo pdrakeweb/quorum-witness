@@ -463,6 +463,12 @@ func (s *store) acceptProposal(sp SignedProposal, now time.Time, rebroadcast boo
 	if rebroadcast {
 		s.broadcastGossip(gossipMsg{Proposal: &sp}, "proposal/"+p.ID())
 	}
+	if s.history != nil {
+		raw, _ := json.Marshal(p)
+		s.history.record(HistoryEvent{TS: now.Unix(), Type: "proposal",
+			Target: p.Target, Voter: p.Proposer, State: p.Kind,
+			Detail: p.ID() + " standby=" + p.PreferredStandby, Data: raw})
+	}
 	s.saveMaintenanceState()
 	return true
 }
@@ -521,6 +527,16 @@ func (s *store) acceptReadinessVote(sv SignedReadinessVote, now time.Time, rebro
 	if rebroadcast {
 		s.broadcastGossip(gossipMsg{Vote: &sv}, "vote/"+v.ProposalID+"/"+v.Voter)
 	}
+	if s.history != nil {
+		raw, _ := json.Marshal(v)
+		state := "not_ready"
+		if v.Ready {
+			state = "ready"
+		}
+		s.history.record(HistoryEvent{TS: v.TS, Type: "readiness_vote",
+			Target: v.ProposalID, Voter: v.Voter, State: state,
+			Detail: v.Detail, Data: raw})
+	}
 	return true
 }
 
@@ -568,6 +584,10 @@ func (s *store) acceptMemberBack(sb SignedMemberBack, now time.Time, rebroadcast
 	if rebroadcast {
 		s.broadcastGossip(gossipMsg{MemberBack: &sb}, "memberback/"+r.ProposalID)
 	}
+	if s.history != nil {
+		s.history.record(HistoryEvent{TS: r.TS, Type: "member_back",
+			Target: r.ProposalID, Voter: r.Member, State: "healthy"})
+	}
 	s.saveMaintenanceState()
 	return true
 }
@@ -608,6 +628,16 @@ func (s *store) acceptExecution(se SignedExecution, now time.Time, rebroadcast b
 	s.mu.Unlock()
 	if rebroadcast {
 		s.broadcastGossip(gossipMsg{Execution: &se}, "execution/"+r.ProposalID)
+	}
+	if s.history != nil {
+		raw, _ := json.Marshal(r)
+		state := "failed"
+		if r.OK {
+			state = "ok"
+		}
+		s.history.record(HistoryEvent{TS: r.TS, Type: "execution",
+			Target: r.ProposalID, Voter: r.Executor, State: state,
+			Detail: r.Direction + " " + r.Detail, Data: raw})
 	}
 	s.saveMaintenanceState()
 	return true
@@ -686,12 +716,32 @@ func (s *store) maintenanceViews(now time.Time) []MaintenanceView {
 	}
 	sort.Strings(ids)
 	var views []MaintenanceView
+	var transitions []HistoryEvent
 	for _, id := range ids {
-		views = append(views, s.maintenanceViewLocked(id, now, mcfg))
+		v := s.maintenanceViewLocked(id, now, mcfg)
+		views = append(views, v)
+		if prev := s.lastMaintStatus[id]; prev != v.Status {
+			s.lastMaintStatus[id] = v.Status
+			if prev != "" {
+				raw, _ := json.Marshal(v)
+				transitions = append(transitions, HistoryEvent{
+					TS: now.Unix(), Type: "maintenance_status", Target: id,
+					Voter: v.Target, State: v.Status,
+					Detail: prev + " -> " + v.Status, Data: raw})
+			}
+		}
 	}
 	if views == nil {
 		views = []MaintenanceView{}
 	}
+	hist := s.history
+	s.mu.Unlock()
+	if hist != nil {
+		for _, e := range transitions {
+			hist.record(e)
+		}
+	}
+	s.mu.Lock()
 	return views
 }
 

@@ -1,61 +1,29 @@
-# Quorum witness
+# Quorum witness — majority-gated failover
 
-Gossip-based quorum witness for majority-gated failover. Every observer
-probes targets, signs observations with Ed25519, and disseminates them
-with HashiCorp memberlist (SWIM gossip). There is no central aggregator:
-each observer merges signed observations and computes the same weighted
-verdict locally. No majority means hold; the current primary stays primary.
+Gossip-based (HashiCorp memberlist) quorum observers. Every observer probes
+the same targets, signs observations with Ed25519, and independently computes
+the same weighted verdict. No majority => hold; current primary stays primary.
 
-## Weights
+- Dashboard: `/dashboard` (chart/table-first, peer links)
+- API: `/status`, `/decision?target=<name>`, `/maintenance`, `/healthz`
+- Maintenance proposals/readiness votes/failback: see `MAINTENANCE.md`
+- ESP32 lightweight witness: see `esp32-witness/README.md`
 
-- `observer`: 3
-- `server`: 2
-- `client`: 1, LAN-only abstention off the home network
-- `witness`: 0.5, lightweight ESP32 observation source (see below)
-- `operator`: 0, maintenance-override identity only; never probes or votes
+## History / replay (48h)
 
-Weights, class, and failure domain come from the local registry, never
-from the wire. A remote-only down majority can be vetoed by fresh LAN
-up votes; a LAN server down vote lets weights decide. Witness and
-client down votes do not count as LAN server down votes.
-
-## ESP32 witness
-
-ESP32 devices are not memberlist members. The ESPHome external
-component in `esp32-witness/` sends one compact HMAC-SHA256-authenticated
-UDP packet to LAN observers. A receiving observer verifies the MAC,
-source subnet, and boot/sequence replay guard, then relays each target
-result as a relay-signed gossip envelope with the witness identity and
-weight 0.5. Capture-mode or heap-guard-failed packets abstain.
-
-Budgets for the reference ESP32-PICO-D4 build: flash increase at most
-32 KB target (64 KB hard stop), static RAM at most 1 KB, steady heap at
-most 4 KB, one UDP socket, staggered nonblocking TCP probes.
+- Per-observer bounded ring, report-only; never feeds verdicts or execution
+- Events: observation state changes, verdict transitions, maintenance
+  proposals/readiness votes/member-back/executions/status transitions,
+  gossip member join/leave, snapshots every 5 min (all decisions)
+- Defaults: 48h retention, 50,000 events, 32 MiB cap, oldest dropped first
+- Config: `"history": {"retention_hours":48,"max_events":50000,"max_bytes":33554432,"snapshot_seconds":300,"file":"/var/lib/quorum-witness/history.jsonl"}`
+- UI: `/history` timeline scrubber (counts, hourly bars, replay at time)
+- API: `/history/events?hours=48&target=<t>&type=<type>`, `/history/replay?at=<unix>`
+- CLI: `observer history --url <base> --hours 48 [--target t] [--type verdict] [--at unix]`
+- Rollback: set `history.enabled=false` or roll image back; ring file can be deleted
 
 ## Run
 
-- Observer: `observer/` Go module; see `examples/observer.json`
-- Container: `compose.observer.yml`, `Dockerfile`
-- systemd: `systemd/quorum-observer.service`
-- Dashboard/status/decision: each observer, port 8790 by default
-- ESP32 witness ingestion: `esp32_witness.bind` UDP, port 8791 in the
-  example; device HMAC keys are secrets and belong only in local config
-
-## Tests
-
-`go test ./...` in `observer/`, including weighted quorum, LAN veto,
-signed-observation tamper/replay, gossip convergence, dashboard weights,
-ESP32 witness packet ingestion, and maintenance proposal/vote/expiry/
-replay/conflict/no-majority/failback simulation.
-
-## Planned maintenance and failback
-
-Signed maintenance proposals, observer readiness votes (quorum majority,
-standby sync fresh, fencing proven, no schedule conflict), approved
-schedule state, an execution-trigger hook interface for a failover
-coordinator, failure-verdict suppression during the window, and
-member-back plus health-soak-gated failback proposals. No readiness
-majority means hold/postpone. Operator override is planned-window only
-and requires fencing proven. The feature is inert unless enabled in
-config, readiness inputs fail closed, and the hook is dry-run unless
-explicitly enabled. See `MAINTENANCE.md`.
+`docker compose -f compose.observer.yml up -d --build` with an
+`observer.json` based on `examples/observer.json` (generate keys with
+`observer keygen` / `observer cluster-keygen`).

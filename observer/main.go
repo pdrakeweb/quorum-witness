@@ -127,6 +127,7 @@ type Config struct {
 	LanGateway      string                   `json:"lan_gateway,omitempty"`
 	ESP32Witness    *ESP32WitnessConfig      `json:"esp32_witness,omitempty"`
 	Maintenance     *MaintenanceConfig       `json:"maintenance,omitempty"`
+	History         *HistoryConfig           `json:"history,omitempty"`
 }
 
 func (c *Config) rules() Rules {
@@ -297,6 +298,9 @@ type store struct {
 	membersFn           func() int
 	accepted            int64
 	rejected            int64
+	history             *historyRing
+	lastVerdict         map[string]string
+	lastMaintStatus     map[string]string
 }
 
 func newStore(cfg *Config) *store {
@@ -307,6 +311,9 @@ func newStore(cfg *Config) *store {
 		majoritySince: map[string]time.Time{},
 		majorityState: map[string]string{}}
 	s.initMaintenance()
+	s.history = newHistoryRing(cfg)
+	s.lastVerdict = map[string]string{}
+	s.lastMaintStatus = map[string]string{}
 	s.broadcasts = &memberlist.TransmitLimitedQueue{
 		NumNodes: func() int {
 			if s.membersFn != nil {
@@ -414,9 +421,13 @@ func (s *store) accept(env Envelope, now time.Time, rebroadcast bool) bool {
 		byVoter = map[string]Envelope{}
 		s.obs[p.Target] = byVoter
 	}
-	if cur, exists := byVoter[p.Voter]; exists && cur.Payload.TS >= p.TS {
-		s.mu.Unlock()
-		return false // duplicate or older observation
+	prevState := ""
+	if cur, exists := byVoter[p.Voter]; exists {
+		if cur.Payload.TS >= p.TS {
+			s.mu.Unlock()
+			return false // duplicate or older observation
+		}
+		prevState = cur.Payload.State
 	}
 	byVoter[p.Voter] = env
 	s.accepted++
@@ -425,6 +436,7 @@ func (s *store) accept(env Envelope, now time.Time, rebroadcast bool) bool {
 		s.nonces = map[string]string{nonceKey: hash}
 	}
 	s.mu.Unlock()
+	s.recordObservation(env, prevState)
 	if rebroadcast {
 		msg, _ := json.Marshal(env)
 		s.broadcasts.QueueBroadcast(&broadcastMsg{msg: msg, key: p.Target + "/" + p.Voter})
@@ -652,6 +664,18 @@ func (s *store) decision(target string, now time.Time) Decision {
 	d.Epoch = s.epoch
 	d.EvaluatedAt = float64(now.Unix())
 	s.mu.Unlock()
+	s.mu.Lock()
+	prevVerdict := s.lastVerdict[target]
+	if prevVerdict != d.Verdict {
+		s.lastVerdict[target] = d.Verdict
+	}
+	s.mu.Unlock()
+	if prevVerdict != "" && prevVerdict != d.Verdict && s.history != nil {
+		raw, _ := json.Marshal(d)
+		s.history.record(HistoryEvent{TS: now.Unix(), Type: "verdict",
+			Target: target, State: d.Verdict,
+			Detail: prevVerdict + " -> " + d.Verdict, Data: raw})
+	}
 	if id, suppressed := s.maintenanceSuppresses(target, now); suppressed {
 		d.Maintenance = true
 		d.MaintenanceID = id
@@ -828,14 +852,15 @@ func onHomeLAN(cfg *Config, sourceIP string) bool {
 // ---------------------------------------------------------------- observer
 
 type observer struct {
-	cfg    *Config
-	key    ed25519.PrivateKey
-	store  *store
-	ml     *memberlist.Memberlist
-	log    *log.Logger
-	done   chan struct{}
-	wg     sync.WaitGroup
-	hookWG sync.WaitGroup
+	cfg          *Config
+	key          ed25519.PrivateKey
+	store        *store
+	ml           *memberlist.Memberlist
+	log          *log.Logger
+	done         chan struct{}
+	wg           sync.WaitGroup
+	hookWG       sync.WaitGroup
+	lastSnapshot int64
 }
 
 // nodeMeta is advertised over gossip so every dashboard can link to the
@@ -928,9 +953,17 @@ type eventDelegate struct{ o *observer }
 
 func (e *eventDelegate) NotifyJoin(n *memberlist.Node) {
 	e.o.log.Printf("gossip join %s %s", n.Name, n.Address())
+	if e.o.store.history != nil {
+		e.o.store.history.record(HistoryEvent{Type: "member", Voter: n.Name,
+			State: "join", Detail: n.Address()})
+	}
 }
 func (e *eventDelegate) NotifyLeave(n *memberlist.Node) {
 	e.o.log.Printf("gossip leave %s %s", n.Name, n.Address())
+	if e.o.store.history != nil {
+		e.o.store.history.record(HistoryEvent{Type: "member", Voter: n.Name,
+			State: "leave", Detail: n.Address()})
+	}
 }
 func (e *eventDelegate) NotifyUpdate(n *memberlist.Node) {}
 
@@ -1049,6 +1082,10 @@ func (o *observer) start() error {
 					o.store.decision(target, now)
 				}
 				o.maintenanceTick(now)
+				if now.Unix()-o.lastSnapshot >= int64(cfg.history().SnapshotSeconds) {
+					o.lastSnapshot = now.Unix()
+					o.snapshotHistory(now)
+				}
 			}
 		}
 	}()
@@ -1070,10 +1107,15 @@ func (o *observer) start() error {
 	if err := o.startWitnessListener(); err != nil {
 		return err
 	}
+	o.lastSnapshot = time.Now().Unix()
+	go o.snapshotHistory(time.Now())
 	return nil
 }
 
 func (o *observer) stop() {
+	if o.store.history != nil {
+		o.store.history.flush()
+	}
 	close(o.done)
 	if o.ml != nil {
 		o.ml.Leave(3 * time.Second)
@@ -1131,6 +1173,7 @@ type Status struct {
 	Rejected         int64               `json:"rejected_observations"`
 	Maintenance      []MaintenanceView   `json:"maintenance"`
 	MaintenanceEpoch int64               `json:"maintenance_epoch"`
+	History          map[string]any      `json:"history,omitempty"`
 	VoteTTLSeconds   int                 `json:"vote_ttl_seconds"`
 	SustainedSeconds int                 `json:"sustained_seconds"`
 }
@@ -1174,6 +1217,7 @@ func (o *observer) status() Status {
 			return st.Members[i].Name < st.Members[j].Name
 		})
 	}
+	st.History = o.store.history.stats()
 	st.Maintenance = o.store.maintenanceViews(now)
 	st.MaintenanceEpoch, _ = o.store.maintenanceEpoch()
 	o.store.mu.Lock()
@@ -1515,6 +1559,7 @@ func (o *observer) httpHandler() http.Handler {
 		return json.Unmarshal(raw, &sv) == nil &&
 			o.store.acceptReadinessVote(sv, time.Now(), true)
 	}))
+	o.historyHandlers(mux, writeJSON)
 	mux.HandleFunc("/maintenance/member-back", submit(func(raw []byte) bool {
 		var sb SignedMemberBack
 		return json.Unmarshal(raw, &sb) == nil &&
@@ -1527,7 +1572,7 @@ func (o *observer) httpHandler() http.Handler {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision|propose-maintenance|member-back|maintenance>")
+		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision|propose-maintenance|member-back|maintenance|history>")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -1590,8 +1635,10 @@ func main() {
 		os.Exit(memberBackCLI(os.Args[2:]))
 	case "maintenance":
 		os.Exit(maintenanceCLI(os.Args[2:]))
+	case "history":
+		os.Exit(historyCLI(os.Args[2:]))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision|propose-maintenance|member-back|maintenance>")
+		fmt.Fprintln(os.Stderr, "usage: observer <run|keygen|cluster-keygen|probe-once|decision|propose-maintenance|member-back|maintenance|history>")
 		os.Exit(2)
 	}
 }
